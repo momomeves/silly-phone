@@ -17,6 +17,7 @@ const defaultSettings = {
     includeContext: true,
     contextMessages: 15,
     includeLorebook: true,
+    worldInfoBudget: 2000,
     maxTokens: 600,
     phoneHistoryLimit: 20,
 };
@@ -47,6 +48,7 @@ function ensureSettings() {
     if (settings.includeContext === undefined) settings.includeContext = defaultSettings.includeContext;
     if (settings.contextMessages === undefined) settings.contextMessages = defaultSettings.contextMessages;
     if (settings.includeLorebook === undefined) settings.includeLorebook = defaultSettings.includeLorebook;
+    if (settings.worldInfoBudget === undefined) settings.worldInfoBudget = defaultSettings.worldInfoBudget;
     if (settings.maxTokens === undefined) settings.maxTokens = defaultSettings.maxTokens;
     if (settings.phoneHistoryLimit === undefined) settings.phoneHistoryLimit = defaultSettings.phoneHistoryLimit;
     if (!settings.chats || typeof settings.chats !== "object") settings.chats = {};
@@ -225,6 +227,25 @@ function getKnownCharacters() {
     return [];
 }
 
+// Расстояние Левенштейна — минимальное число правок (вставка/удаление/замена
+// символа), чтобы превратить одну строку в другую.
+function levenshteinDistance(a, b) {
+    if (a === b) return 0;
+    if (!a.length) return b.length;
+    if (!b.length) return a.length;
+
+    let previousRow = Array.from({ length: b.length + 1 }, (_, j) => j);
+    for (let i = 1; i <= a.length; i++) {
+        const currentRow = [i];
+        for (let j = 1; j <= b.length; j++) {
+            const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+            currentRow[j] = Math.min(currentRow[j - 1] + 1, previousRow[j] + 1, previousRow[j - 1] + cost);
+        }
+        previousRow = currentRow;
+    }
+    return previousRow[b.length];
+}
+
 function findCharacterMatch(name, list) {
     const target = normalizeName(name);
     if (!target || !Array.isArray(list) || list.length === 0) return null;
@@ -236,7 +257,25 @@ function findCharacterMatch(name, list) {
         const n = normalizeName(c?.name);
         return n && (n.includes(target) || target.includes(n));
     });
-    return match || null;
+    if (match) return match;
+
+    // Последний шанс: опечатки/варианты написания одного и того же имени
+    // (например "Рейес" вместо "Рэйес" из карточки/лорбука) — берём ближайшего по
+    // расстоянию Левенштейна персонажа из уже узкого списка (текущий чат/группа),
+    // но только если он действительно близок, а не просто случайно похож.
+    let bestMatch = null;
+    let bestDistance = Infinity;
+    for (const c of list) {
+        const n = normalizeName(c?.name);
+        if (!n) continue;
+        const distance = levenshteinDistance(target, n);
+        const threshold = Math.max(1, Math.floor(Math.max(target.length, n.length) * 0.34));
+        if (distance <= threshold && distance < bestDistance) {
+            bestDistance = distance;
+            bestMatch = c;
+        }
+    }
+    return bestMatch;
 }
 
 // Специально НЕ ищем по всей библиотеке персонажей пользователя (context.characters
@@ -284,7 +323,14 @@ async function buildWorldInfoSnippet() {
 
     try {
         const recentChat = (Array.isArray(context.chat) ? context.chat : []).slice(-settings.contextMessages);
-        const result = await context.getWorldInfoPrompt(recentChat, context.maxContext, true);
+        // Второй параметр — это бюджет токенов, который система лорбука пытается
+        // заполнить записями. Если передать полный context.maxContext (весь размер
+        // контекста подключённой модели — у современных моделей это десятки/сотни
+        // тысяч токенов), лорбук решает, что может занять чуть ли не всё это место,
+        // и раздувает промпт на порядки сильнее, чем нужно для короткого SMS-ответа.
+        // Ограничиваем бюджет явно настраиваемым потолком.
+        const budget = Number.isFinite(context.maxContext) ? Math.min(context.maxContext, settings.worldInfoBudget) : settings.worldInfoBudget;
+        const result = await context.getWorldInfoPrompt(recentChat, budget, true);
         const worldInfoText = result?.worldInfoString?.trim();
         return worldInfoText ? `Мировая информация (лорбук), которая может быть уместна:\n${worldInfoText}\n\n` : "";
     } catch (error) {
@@ -920,6 +966,7 @@ function loadSettingsUi() {
     $("#sp_include_context").prop("checked", settings.includeContext);
     $("#sp_context_messages").val(settings.contextMessages);
     $("#sp_include_lorebook").prop("checked", settings.includeLorebook);
+    $("#sp_world_info_budget").val(settings.worldInfoBudget);
     $("#sp_max_tokens").val(settings.maxTokens);
     $("#sp_phone_history_limit").val(settings.phoneHistoryLimit);
 }
@@ -940,6 +987,15 @@ function onContextMessagesInput(event) {
 
 function onIncludeLorebookInput(event) {
     ensureSettings().includeLorebook = Boolean($(event.target).prop("checked"));
+    saveSettingsDebounced();
+}
+
+function onWorldInfoBudgetInput(event) {
+    let value = parseInt($(event.target).val(), 10);
+    if (Number.isNaN(value)) value = defaultSettings.worldInfoBudget;
+    value = Math.min(8000, Math.max(200, value));
+    $(event.target).val(value);
+    ensureSettings().worldInfoBudget = value;
     saveSettingsDebounced();
 }
 
@@ -981,6 +1037,7 @@ jQuery(async () => {
     $("#sp_include_context").on("input", onIncludeContextInput);
     $("#sp_context_messages").on("input", onContextMessagesInput);
     $("#sp_include_lorebook").on("input", onIncludeLorebookInput);
+    $("#sp_world_info_budget").on("input", onWorldInfoBudgetInput);
     $("#sp_max_tokens").on("input", onMaxTokensInput);
     $("#sp_phone_history_limit").on("input", onPhoneHistoryLimitInput);
 

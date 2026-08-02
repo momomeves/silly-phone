@@ -20,6 +20,11 @@
                 <span>Учитывать лорбук (мировую информацию) при генерации ответа</span>
             </label>
 
+            <label for="sp_world_info_budget">
+                <span>Бюджет токенов на лорбук в одном ответе (маленькое число — короткий ответ дешевле; большая модель без ограничения может раздуть промпт на порядки)</span>
+            </label>
+            <input id="sp_world_info_budget" class="text_pole" type="number" min="200" max="8000" step="100" />
+
             <label for="sp_max_tokens">
                 <span>Максимум токенов на один ответ (все пузырьки сразу)</span>
             </label>
