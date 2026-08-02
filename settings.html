@@ -34,6 +34,30 @@
                 <span>Сколько последних сообщений переписки с контактом помнить</span>
             </label>
             <input id="sp_phone_history_limit" class="text_pole" type="number" min="2" max="200" step="1" />
+
+            <hr />
+
+            <label class="checkbox_label" for="sp_use_custom_api">
+                <input id="sp_use_custom_api" type="checkbox" />
+                <span>Свой API для телефона (необязательно)</span>
+            </label>
+            <small>Если выключено (по умолчанию) — телефон использует то же подключение, что сейчас активно в SillyTavern. Заполните поля ниже, если хотите генерировать SMS-ответы через отдельный (например, более дешёвый) API.</small>
+
+            <label for="sp_custom_api_endpoint">
+                <span>Эндпоинт (OpenAI-совместимый /v1/chat/completions)</span>
+            </label>
+            <input id="sp_custom_api_endpoint" class="text_pole" type="text" placeholder="https://api.openai.com/v1/chat/completions" />
+
+            <label for="sp_custom_api_model">
+                <span>Модель</span>
+            </label>
+            <input id="sp_custom_api_model" class="text_pole" type="text" placeholder="gpt-4o-mini" />
+
+            <label for="sp_custom_api_key">
+                <span>API-ключ</span>
+            </label>
+            <input id="sp_custom_api_key" class="text_pole" type="password" placeholder="sk-..." autocomplete="off" />
+            <small>Ключ хранится только в файле настроек вашей SillyTavern (как и остальные настройки этого расширения) и отправляется единственным запросом напрямую на указанный выше эндпоинт — никуда больше, в частности не в код/репозиторий расширения. Это обычный текст, не зашифрованный секрет-хранилищем: если вы сами экспортируете/расшарите свои настройки SillyTavern целиком, ключ уйдёт вместе с ними — используйте ключ с ограниченным лимитом, а не основной.</small>
         </div>
     </div>
 </div>

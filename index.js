@@ -20,6 +20,14 @@ const defaultSettings = {
     worldInfoBudget: 2000,
     maxTokens: 600,
     phoneHistoryLimit: 20,
+    // Отдельный API специально для генерации в телефоне — необязательный. Пустой
+    // customApiEndpoint означает "использовать активное подключение SillyTavern"
+    // (поведение по умолчанию, как раньше). Хранится в обычных настройках
+    // расширения — см. пояснение про безопасность в README и в settings.html.
+    useCustomApi: false,
+    customApiEndpoint: "",
+    customApiModel: "",
+    customApiKey: "",
 };
 
 const MAX_BUBBLES = 10;
@@ -51,6 +59,10 @@ function ensureSettings() {
     if (settings.worldInfoBudget === undefined) settings.worldInfoBudget = defaultSettings.worldInfoBudget;
     if (settings.maxTokens === undefined) settings.maxTokens = defaultSettings.maxTokens;
     if (settings.phoneHistoryLimit === undefined) settings.phoneHistoryLimit = defaultSettings.phoneHistoryLimit;
+    if (settings.useCustomApi === undefined) settings.useCustomApi = defaultSettings.useCustomApi;
+    if (settings.customApiEndpoint === undefined) settings.customApiEndpoint = defaultSettings.customApiEndpoint;
+    if (settings.customApiModel === undefined) settings.customApiModel = defaultSettings.customApiModel;
+    if (settings.customApiKey === undefined) settings.customApiKey = defaultSettings.customApiKey;
     if (!settings.chats || typeof settings.chats !== "object") settings.chats = {};
 
     return settings;
@@ -66,12 +78,11 @@ function getChatBucket(key) {
     let bucket = settings.chats[key];
 
     if (!bucket) {
-        bucket = { contacts: [], messages: {}, tokenUsage: { total: 0 } };
+        bucket = { contacts: [], messages: {} };
         settings.chats[key] = bucket;
     }
     if (!Array.isArray(bucket.contacts)) bucket.contacts = [];
     if (!bucket.messages || typeof bucket.messages !== "object") bucket.messages = {};
-    if (!bucket.tokenUsage || typeof bucket.tokenUsage !== "object") bucket.tokenUsage = { total: 0 };
 
     return bucket;
 }
@@ -125,17 +136,6 @@ function setContactIncludeInRoleplay(contactId, included) {
     contact.includeInRoleplay = included;
     saveSettingsDebounced();
     syncExtensionPrompt();
-}
-
-function getTokenUsageTotal() {
-    return getChatBucket(getChatKey()).tokenUsage.total || 0;
-}
-
-function addTokenUsage(count) {
-    if (!Number.isFinite(count) || count <= 0) return;
-    const bucket = getChatBucket(getChatKey());
-    bucket.tokenUsage.total += Math.round(count);
-    saveSettingsDebounced();
 }
 
 function removeContact(contactId) {
@@ -209,6 +209,22 @@ function normalizeName(s) {
     return (s || "").trim().toLowerCase();
 }
 
+// Практическая таблица транслитерации кириллицы в латиницу — не точная научная
+// схема, а достаточная, чтобы "Кара"/"Kara" или лорбук на английском для
+// кириллического имени контакта совпадали при сравнении строк.
+const CYRILLIC_TO_LATIN = {
+    а: "a", б: "b", в: "v", г: "g", д: "d", е: "e", ё: "e", ж: "zh", з: "z", и: "i",
+    й: "y", к: "k", л: "l", м: "m", н: "n", о: "o", п: "p", р: "r", с: "s", т: "t",
+    у: "u", ф: "f", х: "kh", ц: "ts", ч: "ch", ш: "sh", щ: "shch", ъ: "", ы: "y",
+    ь: "", э: "e", ю: "yu", я: "ya",
+};
+
+function transliterateToLatin(text) {
+    return Array.from(String(text || "").toLowerCase())
+        .map((ch) => (ch in CYRILLIC_TO_LATIN ? CYRILLIC_TO_LATIN[ch] : ch))
+        .join("");
+}
+
 function getKnownCharacters() {
     const context = getContext();
     const allCharacters = Array.isArray(context.characters) ? context.characters : [];
@@ -246,18 +262,33 @@ function levenshteinDistance(a, b) {
     return previousRow[b.length];
 }
 
+// Сравниваем не только исходное написание имени, но и его транслитерацию —
+// так кириллическое имя контакта находит латинскую карточку и наоборот, если
+// сама карточка тоже написана транслитом (обратное направление — латиница в
+// кириллицу — не делаем: оно намного более неоднозначно и даёт больше ложных
+// срабатываний, чем пользы).
+function nameVariants(name) {
+    const base = normalizeName(name);
+    const translit = transliterateToLatin(base);
+    return base && translit !== base ? [base, translit] : [base];
+}
+
 function findCharacterMatch(name, list) {
-    const target = normalizeName(name);
-    if (!target || !Array.isArray(list) || list.length === 0) return null;
+    const variants = nameVariants(name).filter(Boolean);
+    if (variants.length === 0 || !Array.isArray(list) || list.length === 0) return null;
 
-    let match = list.find((c) => normalizeName(c?.name) === target);
-    if (match) return match;
+    for (const variant of variants) {
+        const match = list.find((c) => normalizeName(c?.name) === variant);
+        if (match) return match;
+    }
 
-    match = list.find((c) => {
-        const n = normalizeName(c?.name);
-        return n && (n.includes(target) || target.includes(n));
-    });
-    if (match) return match;
+    for (const variant of variants) {
+        const match = list.find((c) => {
+            const n = normalizeName(c?.name);
+            return n && (n.includes(variant) || variant.includes(n));
+        });
+        if (match) return match;
+    }
 
     // Последний шанс: опечатки/варианты написания одного и того же имени
     // (например "Рейес" вместо "Рэйес" из карточки/лорбука) — берём ближайшего по
@@ -268,11 +299,13 @@ function findCharacterMatch(name, list) {
     for (const c of list) {
         const n = normalizeName(c?.name);
         if (!n) continue;
-        const distance = levenshteinDistance(target, n);
-        const threshold = Math.max(1, Math.floor(Math.max(target.length, n.length) * 0.34));
-        if (distance <= threshold && distance < bestDistance) {
-            bestDistance = distance;
-            bestMatch = c;
+        for (const variant of variants) {
+            const distance = levenshteinDistance(variant, n);
+            const threshold = Math.max(1, Math.floor(Math.max(variant.length, n.length) * 0.34));
+            if (distance <= threshold && distance < bestDistance) {
+                bestDistance = distance;
+                bestMatch = c;
+            }
         }
     }
     return bestMatch;
@@ -311,10 +344,10 @@ function buildRoleplayContextSnippet() {
     return recent ? `История основного ролевого чата (кто есть кто и что происходит по сюжету):\n${recent}\n\n` : "";
 }
 
-// generateRaw() не подмешивает лорбук сам — сканируем тот же срез чата вручную
+// generateRaw() не подмешивает лорбук сам — сканируем на ключевые слова вручную
 // через штатный метод SillyTavern. isDryRun=true, чтобы не тратить одноразовые
 // срабатывания записей лорбука.
-async function buildWorldInfoSnippet() {
+async function buildWorldInfoSnippet(contact, userText) {
     const settings = ensureSettings();
     if (!settings.includeLorebook) return "";
 
@@ -322,7 +355,27 @@ async function buildWorldInfoSnippet() {
     if (typeof context.getWorldInfoPrompt !== "function") return "";
 
     try {
-        const recentChat = (Array.isArray(context.chat) ? context.chat : []).slice(-settings.contextMessages);
+        const roleplayChat = (Array.isArray(context.chat) ? context.chat : []).slice(-settings.contextMessages);
+
+        // Лорбук триггерится по ключевым словам в переданном тексте — а сама
+        // переписка в телефоне (имя контакта, SMS-сообщения) в основной ролевой
+        // чат никогда не попадает. Без этого NPC, которого обсуждали только по
+        // телефону (как "Рейес" не в основном чате, а только в SMS), никогда не
+        // активирует свою запись в лорбуке, сколько бы мы ни улучшали сравнение
+        // строк самого имени контакта. Добавляем синтетическую "реплику" с именем
+        // контакта (и его транслитерацией — вдруг лорбук написан на другом языке),
+        // последними сообщениями переписки и новым текстом, чтобы у лорбука было
+        // с чем сравнивать ключевые слова.
+        const phoneMessages = getMessages(contact.id)
+            .slice(-settings.phoneHistoryLimit)
+            .map((m) => m.text);
+        const phoneScanText = [contact.name, transliterateToLatin(contact.name), ...phoneMessages, userText]
+            .filter(Boolean)
+            .join("\n");
+        const scanChat = phoneScanText
+            ? [...roleplayChat, { name: contact.name, is_user: false, mes: phoneScanText }]
+            : roleplayChat;
+
         // Второй параметр — это бюджет токенов, который система лорбука пытается
         // заполнить записями. Если передать полный context.maxContext (весь размер
         // контекста подключённой модели — у современных моделей это десятки/сотни
@@ -330,7 +383,7 @@ async function buildWorldInfoSnippet() {
         // и раздувает промпт на порядки сильнее, чем нужно для короткого SMS-ответа.
         // Ограничиваем бюджет явно настраиваемым потолком.
         const budget = Number.isFinite(context.maxContext) ? Math.min(context.maxContext, settings.worldInfoBudget) : settings.worldInfoBudget;
-        const result = await context.getWorldInfoPrompt(recentChat, budget, true);
+        const result = await context.getWorldInfoPrompt(scanChat, budget, true);
         const worldInfoText = result?.worldInfoString?.trim();
         return worldInfoText ? `Мировая информация (лорбук), которая может быть уместна:\n${worldInfoText}\n\n` : "";
     } catch (error) {
@@ -401,13 +454,63 @@ async function buildUserPrompt(contact, userText) {
     const userName = context.name1 || "Пользователь";
 
     const roleplaySnippet = buildRoleplayContextSnippet();
-    const worldInfoSnippet = await buildWorldInfoSnippet();
+    const worldInfoSnippet = await buildWorldInfoSnippet(contact, userText);
     const historySnippet = buildPhoneHistorySnippet(contact);
 
     return `${roleplaySnippet}${worldInfoSnippet}${historySnippet}Новое сообщение от ${userName} в переписке: ${userText}\n\nОтветь как ${contact.name}, следуя формату из системного промпта.`;
 }
 
+// Прямой запрос на пользовательский эндпоинт в OpenAI-совместимом формате
+// (/v1/chat/completions) — используется вместо активного подключения таверны,
+// если в настройках включён и заполнен отдельный API для телефона. Ключ и
+// эндпоинт берутся из settings (обычные настройки расширения, хранятся только
+// в файле настроек SillyTavern пользователя) и уходят единственным fetch()
+// напрямую на указанный адрес — никуда больше.
+async function callCustomApi(systemPrompt, prompt, maxTokens, settings) {
+    const endpoint = settings.customApiEndpoint.trim();
+    const model = settings.customApiModel.trim();
+    const key = settings.customApiKey.trim();
+
+    let response;
+    try {
+        response = await fetch(endpoint, {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                ...(key ? { Authorization: `Bearer ${key}` } : {}),
+            },
+            body: JSON.stringify({
+                model: model || undefined,
+                messages: [
+                    { role: "system", content: systemPrompt },
+                    { role: "user", content: prompt },
+                ],
+                max_tokens: Number.isFinite(maxTokens) && maxTokens > 0 ? maxTokens : undefined,
+            }),
+        });
+    } catch (error) {
+        throw new Error(`Не удалось обратиться к отдельному API телефона (${endpoint}): ${error?.message || String(error)}`);
+    }
+
+    if (!response.ok) {
+        const errorText = (await response.text().catch(() => "")).slice(0, 300);
+        throw new Error(`Отдельный API телефона вернул ошибку ${response.status}: ${errorText || response.statusText}`);
+    }
+
+    const data = await response.json();
+    const text = data?.choices?.[0]?.message?.content;
+    if (typeof text !== "string") {
+        throw new Error("Отдельный API телефона вернул неожиданный формат ответа (ожидался OpenAI-совместимый /v1/chat/completions).");
+    }
+    return text;
+}
+
 async function callLLM(systemPrompt, prompt, maxTokens) {
+    const settings = ensureSettings();
+    if (settings.useCustomApi && settings.customApiEndpoint.trim()) {
+        return await callCustomApi(systemPrompt, prompt, maxTokens, settings);
+    }
+
     const context = getContext();
     const responseLength = Number.isFinite(maxTokens) && maxTokens > 0 ? maxTokens : undefined;
 
@@ -420,8 +523,7 @@ async function callLLM(systemPrompt, prompt, maxTokens) {
 
 // Точный подсчёт токенов зависит от токенизатора конкретного бэкенда, который не
 // всегда доступен из контекста расширения — при отсутствии штатного метода считаем
-// грубую оценку по длине текста и явно помечаем её как приблизительную в UI (см.
-// renderTokenBadge).
+// грубую оценку по длине текста и явно помечаем её как приблизительную в UI.
 async function estimateTokenCount(text) {
     if (!text) return 0;
 
@@ -505,15 +607,18 @@ async function generateReply(contactId, userText) {
     const prompt = await buildUserPrompt(contact, userText);
 
     const raw = ((await callLLM(systemPrompt, prompt, settings.maxTokens)) || "").trim();
-
-    const [promptTokens, responseTokens] = await Promise.all([
-        estimateTokenCount(`${systemPrompt}\n\n${prompt}`),
-        estimateTokenCount(raw),
-    ]);
-    addTokenUsage(promptTokens + responseTokens);
-    refreshTokenBadge();
-
     return parseBubbles(raw, contact.name);
+}
+
+// Оценка размера СЛЕДУЮЩЕГО запроса для этого контакта — не сумма прошлых трат,
+// а то, сколько токенов реально уйдёт в ИИ прямо сейчас (system+user промпт с тем
+// же содержимым, что соберёт generateReply, но с пустым текстом сообщения как
+// плейсхолдером — пока пользователь ещё не отправил следующее).
+async function estimateContactPromptTokens(contact) {
+    const card = resolveCharacterCard(contact.name);
+    const systemPrompt = buildSystemPrompt(contact, card);
+    const prompt = await buildUserPrompt(contact, "");
+    return estimateTokenCount(`${systemPrompt}\n\n${prompt}`);
 }
 
 // ---------------------------------------------------------------------------
@@ -555,15 +660,24 @@ function formatTokenCount(count) {
     return Math.round(count).toLocaleString("ru-RU");
 }
 
+// Плейсхолдер сразу при отрисовке экрана переписки — реальное число досчитывается
+// асинхронно (см. refreshChatTokenBadge) и не должно блокировать рендер.
 function renderTokenBadge() {
-    return `<span class="sp-token-badge" title="Суммарно отправлено моделям в этом ролевом чате через SillyPhone (грубая оценка)">≈ ${formatTokenCount(getTokenUsageTotal())} ток.</span>`;
+    return '<span class="sp-token-badge" title="Оценка размера следующего запроса в ИИ для этой переписки (system+user промпт: история чата, лорбук, переписка) — приблизительно">≈ … ток.</span>';
 }
 
-// Обновляет только текст уже отрисованного бейджа (может быть сразу на нескольких
-// экранах — в шапке списка и в шапке переписки), не трогая остальной DOM, чтобы не
-// сбить анимацию появления пузырьков или скролл во время генерации ответа.
-function refreshTokenBadge() {
-    $(".sp-token-badge").text(`≈ ${formatTokenCount(getTokenUsageTotal())} ток.`);
+// Пересчитывает оценку токенов СЛЕДУЮЩЕГО запроса для конкретного контакта и
+// подставляет в уже отрисованный бейдж — только если пользователь всё ещё
+// смотрит на переписку с этим же контактом (тот же приём, что и isActive() в
+// revealBubbles), чтобы не переписать чужой бейдж после переключения экрана.
+async function refreshChatTokenBadge(contactId) {
+    const contact = getContactById(contactId);
+    if (!contact) return;
+
+    const tokens = await estimateContactPromptTokens(contact);
+    if (activeContactId === contactId && currentView === "chat") {
+        $(".sp-token-badge").text(`≈ ${formatTokenCount(tokens)} ток.`);
+    }
 }
 
 function renderAvatar(contact) {
@@ -623,7 +737,6 @@ function renderHome() {
     return `
         <div id="sp_modal_header" class="sp-header">
             <span class="sp-header-title"><i class="fa-solid fa-comment-sms"></i> Сообщения</span>
-            ${renderTokenBadge()}
             <i class="fa-solid fa-xmark sp_close" title="Закрыть"></i>
         </div>
         <div class="sp-body">
@@ -744,6 +857,7 @@ function openContact(contactId) {
     activeContactId = contactId;
     renderView();
     $("#sp_chat_input").trigger("focus");
+    refreshChatTokenBadge(contactId);
 }
 
 function scrollChatToBottom(smooth) {
@@ -849,6 +963,9 @@ async function onSendClick() {
             $("#sp_chat_send").prop("disabled", false);
             $input.trigger("focus");
         }
+        // Переписка выросла (новое сообщение пользователя, возможно и ответ) —
+        // размер следующего запроса изменился, пересчитываем оценку.
+        refreshChatTokenBadge(contactId);
     }
 }
 
@@ -969,6 +1086,10 @@ function loadSettingsUi() {
     $("#sp_world_info_budget").val(settings.worldInfoBudget);
     $("#sp_max_tokens").val(settings.maxTokens);
     $("#sp_phone_history_limit").val(settings.phoneHistoryLimit);
+    $("#sp_use_custom_api").prop("checked", settings.useCustomApi);
+    $("#sp_custom_api_endpoint").val(settings.customApiEndpoint);
+    $("#sp_custom_api_model").val(settings.customApiModel);
+    $("#sp_custom_api_key").val(settings.customApiKey);
 }
 
 function onIncludeContextInput(event) {
@@ -1017,6 +1138,26 @@ function onPhoneHistoryLimitInput(event) {
     saveSettingsDebounced();
 }
 
+function onUseCustomApiInput(event) {
+    ensureSettings().useCustomApi = Boolean($(event.target).prop("checked"));
+    saveSettingsDebounced();
+}
+
+function onCustomApiEndpointInput(event) {
+    ensureSettings().customApiEndpoint = $(event.target).val() || "";
+    saveSettingsDebounced();
+}
+
+function onCustomApiModelInput(event) {
+    ensureSettings().customApiModel = $(event.target).val() || "";
+    saveSettingsDebounced();
+}
+
+function onCustomApiKeyInput(event) {
+    ensureSettings().customApiKey = $(event.target).val() || "";
+    saveSettingsDebounced();
+}
+
 // ---------------------------------------------------------------------------
 // Инициализация.
 // ---------------------------------------------------------------------------
@@ -1040,6 +1181,10 @@ jQuery(async () => {
     $("#sp_world_info_budget").on("input", onWorldInfoBudgetInput);
     $("#sp_max_tokens").on("input", onMaxTokensInput);
     $("#sp_phone_history_limit").on("input", onPhoneHistoryLimitInput);
+    $("#sp_use_custom_api").on("input", onUseCustomApiInput);
+    $("#sp_custom_api_endpoint").on("input", onCustomApiEndpointInput);
+    $("#sp_custom_api_model").on("input", onCustomApiModelInput);
+    $("#sp_custom_api_key").on("input", onCustomApiKeyInput);
 
     // Делегированные обработчики — вешаем один раз на document, попап можно
     // открывать/закрывать сколько угодно раз без повторного связывания.
