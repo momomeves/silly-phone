@@ -28,11 +28,24 @@ const defaultSettings = {
     customApiEndpoint: "",
     customApiModel: "",
     customApiKey: "",
+    // Потолок паузы между пузырьками при показе ответа. Ответ модели к этому
+    // моменту уже получен целиком, так что это чистая косметика — 0 отключает
+    // задержку совсем и все пузырьки появляются сразу.
+    bubbleDelay: 350,
 };
 
 const MAX_BUBBLES = 10;
 const LONG_LINE_SPLIT_THRESHOLD = 400;
 const LONG_LINE_CHUNK_TARGET = 220;
+
+// Страховка от зависшего эндпоинта: без неё поле ввода осталось бы
+// заблокированным навсегда, а отменить запрос было бы нечем.
+const CUSTOM_API_TIMEOUT_MS = 180000;
+
+// Скан лорбука — самая дорогая часть подготовки запроса. Счётчик токенов
+// повторяет ту же сборку промпта ещё раз, поэтому для НЕГО (и только для него)
+// разрешаем переиспользовать недавний результат скана.
+const WORLD_INFO_CACHE_TTL_MS = 30000;
 
 // Ключ и глубина инъекции переписки в промпт основного ролевого чата — тот же
 // механизм (setExtensionPrompt), что использует sillynotes для своих записей.
@@ -63,6 +76,7 @@ function ensureSettings() {
     if (settings.customApiEndpoint === undefined) settings.customApiEndpoint = defaultSettings.customApiEndpoint;
     if (settings.customApiModel === undefined) settings.customApiModel = defaultSettings.customApiModel;
     if (settings.customApiKey === undefined) settings.customApiKey = defaultSettings.customApiKey;
+    if (settings.bubbleDelay === undefined) settings.bubbleDelay = defaultSettings.bubbleDelay;
     if (!settings.chats || typeof settings.chats !== "object") settings.chats = {};
 
     return settings;
@@ -142,6 +156,7 @@ function removeContact(contactId) {
     const bucket = getChatBucket(getChatKey());
     bucket.contacts = bucket.contacts.filter((c) => c.id !== contactId);
     delete bucket.messages[contactId];
+    worldInfoCacheByContact.delete(contactId);
     saveSettingsDebounced();
     syncExtensionPrompt();
 }
@@ -157,6 +172,7 @@ function addMessage(contactId, sender, text) {
 function clearContactMessages(contactId) {
     const bucket = getChatBucket(getChatKey());
     bucket.messages[contactId] = [];
+    worldInfoCacheByContact.delete(contactId);
     saveSettingsDebounced();
     syncExtensionPrompt();
 }
@@ -344,15 +360,25 @@ function buildRoleplayContextSnippet() {
     return recent ? `История основного ролевого чата (кто есть кто и что происходит по сюжету):\n${recent}\n\n` : "";
 }
 
+// Последний результат скана лорбука по контакту — только для счётчика токенов
+// (allowCached), см. WORLD_INFO_CACHE_TTL_MS. Сама генерация ответа кэш никогда
+// не использует: там всегда нужен свежий скан под конкретный текст сообщения.
+const worldInfoCacheByContact = new Map();
+
 // generateRaw() не подмешивает лорбук сам — сканируем на ключевые слова вручную
 // через штатный метод SillyTavern. isDryRun=true, чтобы не тратить одноразовые
 // срабатывания записей лорбука.
-async function buildWorldInfoSnippet(contact, userText) {
+async function buildWorldInfoSnippet(contact, userText, { allowCached = false } = {}) {
     const settings = ensureSettings();
     if (!settings.includeLorebook) return "";
 
     const context = getContext();
     if (typeof context.getWorldInfoPrompt !== "function") return "";
+
+    if (allowCached) {
+        const cached = worldInfoCacheByContact.get(contact.id);
+        if (cached && Date.now() - cached.timestamp < WORLD_INFO_CACHE_TTL_MS) return cached.snippet;
+    }
 
     try {
         const roleplayChat = (Array.isArray(context.chat) ? context.chat : []).slice(-settings.contextMessages);
@@ -385,7 +411,10 @@ async function buildWorldInfoSnippet(contact, userText) {
         const budget = Number.isFinite(context.maxContext) ? Math.min(context.maxContext, settings.worldInfoBudget) : settings.worldInfoBudget;
         const result = await context.getWorldInfoPrompt(scanChat, budget, true);
         const worldInfoText = result?.worldInfoString?.trim();
-        return worldInfoText ? `Мировая информация (лорбук), которая может быть уместна:\n${worldInfoText}\n\n` : "";
+        const snippet = worldInfoText ? `Мировая информация (лорбук), которая может быть уместна:\n${worldInfoText}\n\n` : "";
+
+        worldInfoCacheByContact.set(contact.id, { snippet, timestamp: Date.now() });
+        return snippet;
     } catch (error) {
         console.error("[SillyPhone] world info lookup failed", error);
         return "";
@@ -449,12 +478,12 @@ function buildSystemPrompt(contact, card) {
     return lines.join("\n");
 }
 
-async function buildUserPrompt(contact, userText) {
+async function buildUserPrompt(contact, userText, options) {
     const context = getContext();
     const userName = context.name1 || "Пользователь";
 
     const roleplaySnippet = buildRoleplayContextSnippet();
-    const worldInfoSnippet = await buildWorldInfoSnippet(contact, userText);
+    const worldInfoSnippet = await buildWorldInfoSnippet(contact, userText, options);
     const historySnippet = buildPhoneHistorySnippet(contact);
 
     return `${roleplaySnippet}${worldInfoSnippet}${historySnippet}Новое сообщение от ${userName} в переписке: ${userText}\n\nОтветь как ${contact.name}, следуя формату из системного промпта.`;
@@ -467,47 +496,61 @@ async function buildUserPrompt(contact, userText) {
 // в файле настроек SillyTavern пользователя) и уходят единственным fetch()
 // напрямую на указанный адрес — никуда больше.
 async function callCustomApi(systemPrompt, prompt, maxTokens, settings) {
-    const endpoint = settings.customApiEndpoint.trim();
-    const model = settings.customApiModel.trim();
-    const key = settings.customApiKey.trim();
+    const endpoint = String(settings.customApiEndpoint || "").trim();
+    const model = String(settings.customApiModel || "").trim();
+    const key = String(settings.customApiKey || "").trim();
 
-    let response;
+    // Таймаут снимается только в самом конце (в finally), чтобы он покрывал и
+    // чтение тела ответа: fetch резолвится уже на заголовках, и без этого
+    // «отвечающий, но не досылающий тело» сервер всё равно повесил бы UI.
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), CUSTOM_API_TIMEOUT_MS);
+
     try {
-        response = await fetch(endpoint, {
-            method: "POST",
-            headers: {
-                "Content-Type": "application/json",
-                ...(key ? { Authorization: `Bearer ${key}` } : {}),
-            },
-            body: JSON.stringify({
-                model: model || undefined,
-                messages: [
-                    { role: "system", content: systemPrompt },
-                    { role: "user", content: prompt },
-                ],
-                max_tokens: Number.isFinite(maxTokens) && maxTokens > 0 ? maxTokens : undefined,
-            }),
-        });
-    } catch (error) {
-        throw new Error(`Не удалось обратиться к отдельному API телефона (${endpoint}): ${error?.message || String(error)}`);
-    }
+        let response;
+        try {
+            response = await fetch(endpoint, {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                    ...(key ? { Authorization: `Bearer ${key}` } : {}),
+                },
+                body: JSON.stringify({
+                    model: model || undefined,
+                    messages: [
+                        { role: "system", content: systemPrompt },
+                        { role: "user", content: prompt },
+                    ],
+                    max_tokens: Number.isFinite(maxTokens) && maxTokens > 0 ? maxTokens : undefined,
+                }),
+                signal: controller.signal,
+            });
+        } catch (error) {
+            if (error?.name === "AbortError") {
+                throw new Error(`Отдельный API телефона не ответил за ${Math.round(CUSTOM_API_TIMEOUT_MS / 1000)} с — запрос отменён.`);
+            }
+            throw new Error(`Не удалось обратиться к отдельному API телефона (${endpoint}): ${error?.message || String(error)}`);
+        }
 
-    if (!response.ok) {
-        const errorText = (await response.text().catch(() => "")).slice(0, 300);
-        throw new Error(`Отдельный API телефона вернул ошибку ${response.status}: ${errorText || response.statusText}`);
-    }
+        if (!response.ok) {
+            const errorText = (await response.text().catch(() => "")).slice(0, 300);
+            throw new Error(`Отдельный API телефона вернул ошибку ${response.status}: ${errorText || response.statusText}`);
+        }
 
-    const data = await response.json();
-    const text = data?.choices?.[0]?.message?.content;
-    if (typeof text !== "string") {
-        throw new Error("Отдельный API телефона вернул неожиданный формат ответа (ожидался OpenAI-совместимый /v1/chat/completions).");
+        const data = await response.json();
+        const text = data?.choices?.[0]?.message?.content;
+        if (typeof text !== "string") {
+            throw new Error("Отдельный API телефона вернул неожиданный формат ответа (ожидался OpenAI-совместимый /v1/chat/completions).");
+        }
+        return text;
+    } finally {
+        clearTimeout(timeoutId);
     }
-    return text;
 }
 
 async function callLLM(systemPrompt, prompt, maxTokens) {
     const settings = ensureSettings();
-    if (settings.useCustomApi && settings.customApiEndpoint.trim()) {
+    if (settings.useCustomApi && String(settings.customApiEndpoint || "").trim()) {
         return await callCustomApi(systemPrompt, prompt, maxTokens, settings);
     }
 
@@ -541,7 +584,14 @@ async function estimateTokenCount(text) {
         console.error("[SillyPhone] token count failed, falling back to estimate", error);
     }
 
-    return Math.ceil(text.length / 4);
+    // Грубая оценка, когда штатный токенизатор недоступен. Считать по общей
+    // формуле «символов / 4» нельзя: она выведена для английского, а кириллица
+    // у большинства токенизаторов режется примерно вдвое мельче (~2 символа на
+    // токен), и для русской переписки такая оценка занижала бы результат почти
+    // в два раза.
+    const cyrillicChars = (text.match(/[Ѐ-ӿ]/g) || []).length;
+    const otherChars = text.length - cyrillicChars;
+    return Math.ceil(cyrillicChars / 2 + otherChars / 4);
 }
 
 function escapeRegExp(s) {
@@ -614,10 +664,13 @@ async function generateReply(contactId, userText) {
 // а то, сколько токенов реально уйдёт в ИИ прямо сейчас (system+user промпт с тем
 // же содержимым, что соберёт generateReply, но с пустым текстом сообщения как
 // плейсхолдером — пока пользователь ещё не отправил следующее).
+// allowCached: бейдж — это справочное приблизительное число (и помечено как ≈),
+// ради него не стоит гонять полный скан лорбука второй раз подряд сразу после
+// генерации, которая только что отсканировала почти тот же текст.
 async function estimateContactPromptTokens(contact) {
     const card = resolveCharacterCard(contact.name);
     const systemPrompt = buildSystemPrompt(contact, card);
-    const prompt = await buildUserPrompt(contact, "");
+    const prompt = await buildUserPrompt(contact, "", { allowCached: true });
     return estimateTokenCount(`${systemPrompt}\n\n${prompt}`);
 }
 
@@ -666,17 +719,37 @@ function renderTokenBadge() {
     return '<span class="sp-token-badge" title="Оценка размера следующего запроса в ИИ для этой переписки (system+user промпт: история чата, лорбук, переписка) — приблизительно">≈ … ток.</span>';
 }
 
+// Пересчёты, которые уже идут — чтобы не запускать вторую дорогую оценку для
+// того же контакта поверх незавершённой (например, при быстрой отправке
+// сообщений подряд).
+const pendingBadgeRefreshes = new Set();
+
+function isViewingContact(contactId) {
+    return activeContactId === contactId && currentView === "chat" && $("#sp_overlay").length > 0;
+}
+
 // Пересчитывает оценку токенов СЛЕДУЮЩЕГО запроса для конкретного контакта и
-// подставляет в уже отрисованный бейдж — только если пользователь всё ещё
-// смотрит на переписку с этим же контактом (тот же приём, что и isActive() в
-// revealBubbles), чтобы не переписать чужой бейдж после переключения экрана.
+// подставляет в уже отрисованный бейдж. Видимость проверяется ДО пересчёта —
+// сама оценка стоит дорого (сборка промпта + токенизация), и делать её ради
+// экрана, на который пользователь уже не смотрит, бессмысленно.
 async function refreshChatTokenBadge(contactId) {
+    if (!isViewingContact(contactId) || pendingBadgeRefreshes.has(contactId)) return;
+
     const contact = getContactById(contactId);
     if (!contact) return;
 
-    const tokens = await estimateContactPromptTokens(contact);
-    if (activeContactId === contactId && currentView === "chat") {
-        $(".sp-token-badge").text(`≈ ${formatTokenCount(tokens)} ток.`);
+    pendingBadgeRefreshes.add(contactId);
+    try {
+        const tokens = await estimateContactPromptTokens(contact);
+        if (isViewingContact(contactId)) {
+            $(".sp-token-badge").text(`≈ ${formatTokenCount(tokens)} ток.`);
+        }
+    } catch (error) {
+        // Бейдж — справочная информация, его поломка не должна всплывать
+        // необработанным промисом и мешать переписке.
+        console.error("[SillyPhone] token badge estimate failed", error);
+    } finally {
+        pendingBadgeRefreshes.delete(contactId);
     }
 }
 
@@ -899,18 +972,29 @@ function sleep(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+// К моменту показа пузырьков ответ модели уже получен ЦЕЛИКОМ — всё, что мы
+// здесь ждём, это чистая косметика поверх готового текста. Поэтому пауза жёстко
+// ограничена настройкой bubbleDelay (потолок на пузырёк, по умолчанию 350 мс):
+// длина сообщения влияет на неё лишь в пределах этого потолка. Раньше потолка
+// фактически не было (до 2050 мс на пузырёк), и ответ из 10 пузырьков заставлял
+// ждать больше 20 секунд уже после того, как модель всё сгенерировала.
 function computeTypingDelay(text) {
-    const base = 450;
-    const perChar = 16;
-    return base + Math.min(1600, text.length * perChar);
+    const max = Math.max(0, ensureSettings().bubbleDelay);
+    if (max === 0) return 0;
+
+    const lengthFactor = Math.min(1, (text?.length || 0) / 120);
+    return Math.round(max * (0.45 + 0.55 * lengthFactor));
 }
 
 async function revealBubbles(contactId, bubbles) {
     for (const bubbleText of bubbles) {
         const isActive = () => activeContactId === contactId && currentView === "chat";
+        const delay = computeTypingDelay(bubbleText);
 
-        if (isActive()) showTypingIndicator();
-        await sleep(computeTypingDelay(bubbleText));
+        if (delay > 0) {
+            if (isActive()) showTypingIndicator();
+            await sleep(delay);
+        }
 
         const message = addMessage(contactId, "contact", bubbleText);
         if (isActive()) {
@@ -1069,6 +1153,9 @@ function openPopup() {
 
 function onChatChanged() {
     if ($("#sp_overlay").length) closePopup();
+    // id контактов уникальны в пределах чата, но лорбук и история — уже другие,
+    // поэтому кэш скана от прошлого чата больше не релевантен.
+    worldInfoCacheByContact.clear();
     // getChatKey() теперь укажет на новый чат — пересинхронизируем инъекцию под его
     // собственные отмеченные контакты (или снимаем её, если в новом чате таких нет).
     syncExtensionPrompt();
@@ -1086,6 +1173,7 @@ function loadSettingsUi() {
     $("#sp_world_info_budget").val(settings.worldInfoBudget);
     $("#sp_max_tokens").val(settings.maxTokens);
     $("#sp_phone_history_limit").val(settings.phoneHistoryLimit);
+    $("#sp_bubble_delay").val(settings.bubbleDelay);
     $("#sp_use_custom_api").prop("checked", settings.useCustomApi);
     $("#sp_custom_api_endpoint").val(settings.customApiEndpoint);
     $("#sp_custom_api_model").val(settings.customApiModel);
@@ -1138,6 +1226,15 @@ function onPhoneHistoryLimitInput(event) {
     saveSettingsDebounced();
 }
 
+function onBubbleDelayInput(event) {
+    let value = parseInt($(event.target).val(), 10);
+    if (Number.isNaN(value)) value = defaultSettings.bubbleDelay;
+    value = Math.min(2000, Math.max(0, value));
+    $(event.target).val(value);
+    ensureSettings().bubbleDelay = value;
+    saveSettingsDebounced();
+}
+
 function onUseCustomApiInput(event) {
     ensureSettings().useCustomApi = Boolean($(event.target).prop("checked"));
     saveSettingsDebounced();
@@ -1181,6 +1278,7 @@ jQuery(async () => {
     $("#sp_world_info_budget").on("input", onWorldInfoBudgetInput);
     $("#sp_max_tokens").on("input", onMaxTokensInput);
     $("#sp_phone_history_limit").on("input", onPhoneHistoryLimitInput);
+    $("#sp_bubble_delay").on("input", onBubbleDelayInput);
     $("#sp_use_custom_api").on("input", onUseCustomApiInput);
     $("#sp_custom_api_endpoint").on("input", onCustomApiEndpointInput);
     $("#sp_custom_api_model").on("input", onCustomApiModelInput);

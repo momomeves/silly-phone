@@ -35,6 +35,12 @@
             </label>
             <input id="sp_phone_history_limit" class="text_pole" type="number" min="2" max="200" step="1" />
 
+            <label for="sp_bubble_delay">
+                <span>Пауза между пузырьками, мс (0 — показывать весь ответ сразу)</span>
+            </label>
+            <input id="sp_bubble_delay" class="text_pole" type="number" min="0" max="2000" step="50" />
+            <small>Только видимость «печатает…»: ответ модели к этому моменту уже получен целиком, так что чем больше значение, тем дольше вы ждёте на ровном месте. При 10 пузырьках 350 мс дают ~3 с, 2000 мс — ~20 с.</small>
+
             <hr />
 
             <label class="checkbox_label" for="sp_use_custom_api">
