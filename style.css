@@ -24,6 +24,7 @@
 }
 
 #sp_modal {
+    position: relative;
     width: 100%;
     max-width: 420px;
     height: 100%;
@@ -50,10 +51,45 @@
 .sp-header {
     display: flex;
     align-items: center;
+    justify-content: space-between;
     gap: 10px;
     padding: 12px 16px;
     border-bottom: 1px solid rgba(255, 255, 255, 0.1);
     font-weight: 600;
+    flex-shrink: 0;
+}
+
+.sp-chat-subheader {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 16px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+    font-size: 0.85em;
+    flex-shrink: 0;
+}
+
+.sp-context-toggle {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+    opacity: 0.85;
+}
+
+.sp-context-toggle input {
+    cursor: pointer;
+}
+
+.sp-token-badge {
+    font-size: 0.75em;
+    font-weight: 400;
+    opacity: 0.75;
+    padding: 2px 8px;
+    border: 1px solid rgba(255, 255, 255, 0.15);
+    border-radius: 999px;
+    white-space: nowrap;
     flex-shrink: 0;
 }
 
@@ -144,6 +180,15 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.sp-contact-included-badge {
+    font-size: 0.8em;
+    opacity: 0.7;
+    flex-shrink: 0;
 }
 
 .sp-contact-preview {
@@ -195,18 +240,45 @@
 
 /* --- Добавление контакта --- */
 
-.sp-add-contact {
-    display: flex;
-    gap: 8px;
-    flex-wrap: wrap;
-    padding-top: 8px;
-    border-top: 1px solid rgba(255, 255, 255, 0.1);
+.sp-add-contact-btn {
+    width: 100%;
     flex-shrink: 0;
 }
 
-#sp_new_contact_name {
-    flex: 1;
-    min-width: 140px;
+/* Диалог добавления контакта — второй слой поверх #sp_modal (см. openAddContactDialog
+   в index.js), а не поверх всего экрана, чтобы визуально оставаться "внутри телефона". */
+.sp-dialog-overlay {
+    position: absolute;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.55);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+    z-index: 10;
+}
+
+.sp-dialog {
+    width: 100%;
+    max-width: 300px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding: 16px;
+    background: var(--SmartThemeBlurTintColor, #1e1e1e);
+    border: 1px solid var(--SmartThemeBorderColor, #444);
+    border-radius: 12px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+}
+
+.sp-dialog-title {
+    font-weight: 600;
+}
+
+.sp-dialog-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
 }
 
 /* --- Переписка --- */

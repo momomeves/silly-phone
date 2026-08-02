@@ -5,7 +5,7 @@
 // разбить ответ (1-10 пузырьков за один запрос).
 
 import { extension_settings, getContext, renderExtensionTemplateAsync } from "../../../extensions.js";
-import { saveSettingsDebounced } from "../../../../script.js";
+import { saveSettingsDebounced, extension_prompt_types, extension_prompt_roles } from "../../../../script.js";
 
 // Папку могут установить под любым именем (например, по имени репозитория при
 // установке по GitHub-ссылке), поэтому вычисляем путь динамически.
@@ -24,6 +24,11 @@ const defaultSettings = {
 const MAX_BUBBLES = 10;
 const LONG_LINE_SPLIT_THRESHOLD = 400;
 const LONG_LINE_CHUNK_TARGET = 220;
+
+// Ключ и глубина инъекции переписки в промпт основного ролевого чата — тот же
+// механизм (setExtensionPrompt), что использует sillynotes для своих записей.
+const EXTENSION_PROMPT_KEY = "sillyphone_context";
+const EXTENSION_PROMPT_DEPTH = 4;
 
 let currentView = "home"; // "home" | "chat"
 let activeContactId = null;
@@ -59,11 +64,12 @@ function getChatBucket(key) {
     let bucket = settings.chats[key];
 
     if (!bucket) {
-        bucket = { contacts: [], messages: {} };
+        bucket = { contacts: [], messages: {}, tokenUsage: { total: 0 } };
         settings.chats[key] = bucket;
     }
     if (!Array.isArray(bucket.contacts)) bucket.contacts = [];
     if (!bucket.messages || typeof bucket.messages !== "object") bucket.messages = {};
+    if (!bucket.tokenUsage || typeof bucket.tokenUsage !== "object") bucket.tokenUsage = { total: 0 };
 
     return bucket;
 }
@@ -99,10 +105,35 @@ function addContact(name) {
     const existing = contacts.find((c) => c.name.toLowerCase() === trimmed.toLowerCase());
     if (existing) return existing;
 
-    const contact = { id: generateId(), name: trimmed, color: colorForName(trimmed), createdAt: Date.now() };
+    const contact = {
+        id: generateId(),
+        name: trimmed,
+        color: colorForName(trimmed),
+        createdAt: Date.now(),
+        includeInRoleplay: false,
+    };
     contacts.push(contact);
     saveSettingsDebounced();
     return contact;
+}
+
+function setContactIncludeInRoleplay(contactId, included) {
+    const contact = getContactById(contactId);
+    if (!contact) return;
+    contact.includeInRoleplay = included;
+    saveSettingsDebounced();
+    syncExtensionPrompt();
+}
+
+function getTokenUsageTotal() {
+    return getChatBucket(getChatKey()).tokenUsage.total || 0;
+}
+
+function addTokenUsage(count) {
+    if (!Number.isFinite(count) || count <= 0) return;
+    const bucket = getChatBucket(getChatKey());
+    bucket.tokenUsage.total += Math.round(count);
+    saveSettingsDebounced();
 }
 
 function removeContact(contactId) {
@@ -110,6 +141,7 @@ function removeContact(contactId) {
     bucket.contacts = bucket.contacts.filter((c) => c.id !== contactId);
     delete bucket.messages[contactId];
     saveSettingsDebounced();
+    syncExtensionPrompt();
 }
 
 function addMessage(contactId, sender, text) {
@@ -124,6 +156,45 @@ function clearContactMessages(contactId) {
     const bucket = getChatBucket(getChatKey());
     bucket.messages[contactId] = [];
     saveSettingsDebounced();
+    syncExtensionPrompt();
+}
+
+// Подмешивает переписку контактов, отмеченных "учитывать в ролевом чате", в промпт
+// основного чата — тем же способом, что использует Author's Note/сторонние
+// расширения (setExtensionPrompt). Если ни один контакт не отмечен (или у отмеченных
+// пока нет сообщений) — снимает инъекцию.
+function syncExtensionPrompt() {
+    const context = getContext();
+    if (typeof context.setExtensionPrompt !== "function") return;
+
+    const settings = ensureSettings();
+    const userName = context.name1 || "Пользователь";
+    const included = getContacts().filter((c) => c.includeInRoleplay);
+
+    const blocks = included
+        .map((contact) => {
+            const messages = getMessages(contact.id).slice(-settings.phoneHistoryLimit);
+            if (messages.length === 0) return null;
+            const lines = messages.map((m) => `${m.sender === "user" ? userName : contact.name}: ${m.text}`);
+            return `Переписка по SMS с ${contact.name}:\n${lines.join("\n")}`;
+        })
+        .filter(Boolean);
+
+    if (blocks.length === 0) {
+        context.setExtensionPrompt(EXTENSION_PROMPT_KEY, "", extension_prompt_types.NONE, EXTENSION_PROMPT_DEPTH);
+        return;
+    }
+
+    const text = `[Переписка по телефону, которая известна ${userName} и может быть уместна для контекста:\n${blocks.join("\n\n")}]`;
+
+    context.setExtensionPrompt(
+        EXTENSION_PROMPT_KEY,
+        text,
+        extension_prompt_types.IN_PROMPT,
+        EXTENSION_PROMPT_DEPTH,
+        false,
+        extension_prompt_roles.SYSTEM,
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -168,14 +239,12 @@ function findCharacterMatch(name, list) {
     return match || null;
 }
 
+// Специально НЕ ищем по всей библиотеке персонажей пользователя (context.characters
+// целиком), только среди персонажей текущего чата/группы — иначе NPC в одном чате
+// мог бы случайно получить карточку одноимённого, но никак не связанного персонажа
+// из совершенно другой, чужой истории.
 function resolveCharacterCard(name) {
-    const scoped = getKnownCharacters();
-    let match = findCharacterMatch(name, scoped);
-    if (match) return match;
-
-    const context = getContext();
-    const all = Array.isArray(context.characters) ? context.characters : [];
-    return findCharacterMatch(name, all);
+    return findCharacterMatch(name, getKnownCharacters());
 }
 
 // Карточки бывают в разных форматах (плоские поля / вложенные в data для v2) —
@@ -303,6 +372,30 @@ async function callLLM(systemPrompt, prompt, maxTokens) {
     return await context.generateQuietPrompt({ quietPrompt: `${systemPrompt}\n\n${prompt}`, responseLength });
 }
 
+// Точный подсчёт токенов зависит от токенизатора конкретного бэкенда, который не
+// всегда доступен из контекста расширения — при отсутствии штатного метода считаем
+// грубую оценку по длине текста и явно помечаем её как приблизительную в UI (см.
+// renderTokenBadge).
+async function estimateTokenCount(text) {
+    if (!text) return 0;
+
+    try {
+        const context = getContext();
+        if (typeof context.getTokenCountAsync === "function") {
+            const count = await context.getTokenCountAsync(text);
+            if (Number.isFinite(count)) return count;
+        }
+        if (typeof context.getTokenCount === "function") {
+            const count = context.getTokenCount(text);
+            if (Number.isFinite(count)) return count;
+        }
+    } catch (error) {
+        console.error("[SillyPhone] token count failed, falling back to estimate", error);
+    }
+
+    return Math.ceil(text.length / 4);
+}
+
 function escapeRegExp(s) {
     return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
@@ -366,6 +459,14 @@ async function generateReply(contactId, userText) {
     const prompt = await buildUserPrompt(contact, userText);
 
     const raw = ((await callLLM(systemPrompt, prompt, settings.maxTokens)) || "").trim();
+
+    const [promptTokens, responseTokens] = await Promise.all([
+        estimateTokenCount(`${systemPrompt}\n\n${prompt}`),
+        estimateTokenCount(raw),
+    ]);
+    addTokenUsage(promptTokens + responseTokens);
+    refreshTokenBadge();
+
     return parseBubbles(raw, contact.name);
 }
 
@@ -404,6 +505,21 @@ function formatPreviewTime(timestamp) {
     return sameDay ? formatClockTime(timestamp) : d.toLocaleDateString([], { day: "2-digit", month: "2-digit" });
 }
 
+function formatTokenCount(count) {
+    return Math.round(count).toLocaleString("ru-RU");
+}
+
+function renderTokenBadge() {
+    return `<span class="sp-token-badge" title="Суммарно отправлено моделям в этом ролевом чате через SillyPhone (грубая оценка)">≈ ${formatTokenCount(getTokenUsageTotal())} ток.</span>`;
+}
+
+// Обновляет только текст уже отрисованного бейджа (может быть сразу на нескольких
+// экранах — в шапке списка и в шапке переписки), не трогая остальной DOM, чтобы не
+// сбить анимацию появления пузырьков или скролл во время генерации ответа.
+function refreshTokenBadge() {
+    $(".sp-token-badge").text(`≈ ${formatTokenCount(getTokenUsageTotal())} ток.`);
+}
+
 function renderAvatar(contact) {
     return `<div class="sp-avatar" style="background:${contact.color || colorForName(contact.name)}">${escapeHtml(avatarInitial(contact.name))}</div>`;
 }
@@ -414,12 +530,15 @@ function renderContactRow(contact) {
         ? escapeHtml(last.text.length > 40 ? `${last.text.slice(0, 40)}…` : last.text)
         : '<span class="sp-contact-preview-empty">Нет сообщений</span>';
     const time = last ? formatPreviewTime(last.timestamp) : "";
+    const includedBadge = contact.includeInRoleplay
+        ? '<i class="fa-solid fa-eye sp-contact-included-badge" title="Учитывается в основном ролевом чате"></i>'
+        : "";
 
     return `
         <div class="sp-contact-row" data-contact-id="${contact.id}">
             ${renderAvatar(contact)}
             <div class="sp-contact-info">
-                <div class="sp-contact-name">${escapeHtml(contact.name)}</div>
+                <div class="sp-contact-name">${escapeHtml(contact.name)}${includedBadge}</div>
                 <div class="sp-contact-preview">${preview}</div>
             </div>
             <div class="sp-contact-meta">
@@ -453,22 +572,45 @@ function renderHome() {
               .sort((a, b) => (getLastMessage(b.id)?.timestamp || b.createdAt) - (getLastMessage(a.id)?.timestamp || a.createdAt))
               .map(renderContactRow)
               .join("")
-        : '<div class="sp-empty">Пока нет контактов — добавьте первый ниже.</div>';
+        : '<div class="sp-empty">Пока нет контактов — добавьте первый кнопкой выше.</div>';
 
     return `
         <div id="sp_modal_header" class="sp-header">
             <span class="sp-header-title"><i class="fa-solid fa-comment-sms"></i> Сообщения</span>
+            ${renderTokenBadge()}
             <i class="fa-solid fa-xmark sp_close" title="Закрыть"></i>
         </div>
         <div class="sp-body">
+            <button type="button" id="sp_open_add_contact" class="menu_button sp-add-contact-btn"><i class="fa-solid fa-plus"></i> Добавить контакт</button>
             <div class="sp-contact-list">${listHtml}</div>
-            <div class="sp-add-contact">
-                <input id="sp_new_contact_name" class="text_pole" type="text" list="sp_contact_suggestions" placeholder="Имя персонажа" />
+        </div>
+    `;
+}
+
+function renderAddContactDialogHtml() {
+    return `
+        <div id="sp_add_dialog_overlay" class="sp-dialog-overlay">
+            <div class="sp-dialog">
+                <div class="sp-dialog-title">Новый контакт</div>
+                <input id="sp_dialog_contact_name" class="text_pole" type="text" list="sp_contact_suggestions" placeholder="Имя персонажа" />
                 <datalist id="sp_contact_suggestions">${renderContactSuggestions()}</datalist>
-                <button type="button" id="sp_add_contact_btn" class="menu_button"><i class="fa-solid fa-plus"></i> Добавить контакт</button>
+                <div class="sp-dialog-actions">
+                    <button type="button" id="sp_dialog_cancel" class="menu_button">Отмена</button>
+                    <button type="button" id="sp_dialog_add" class="menu_button"><i class="fa-solid fa-plus"></i> Добавить</button>
+                </div>
             </div>
         </div>
     `;
+}
+
+function openAddContactDialog() {
+    $("#sp_add_dialog_overlay").remove();
+    $("#sp_modal").append(renderAddContactDialogHtml());
+    $("#sp_dialog_contact_name").trigger("focus");
+}
+
+function closeAddContactDialog() {
+    $("#sp_add_dialog_overlay").remove();
 }
 
 function renderMessageBubble(message, animate) {
@@ -508,6 +650,13 @@ function renderChatScreen(contact) {
             <span class="sp-header-title sp-header-contact-name">${escapeHtml(contact.name)}</span>
             <i class="fa-solid fa-trash-can sp_clear_thread" title="Очистить переписку"></i>
             <i class="fa-solid fa-xmark sp_close" title="Закрыть"></i>
+        </div>
+        <div class="sp-chat-subheader">
+            <label class="sp-context-toggle" title="Если включено, эта переписка попадает в промпт основного ролевого чата — модель будет знать о ней при генерации ответа там">
+                <input type="checkbox" id="sp_include_in_roleplay" ${contact.includeInRoleplay ? "checked" : ""} />
+                <span>Учитывать в ролевом чате</span>
+            </label>
+            ${renderTokenBadge()}
         </div>
         <div class="sp-body sp-chat-body">
             <div id="sp_chat_messages" class="sp-chat-messages">${renderChatMessagesHtml(contact)}</div>
@@ -611,6 +760,7 @@ async function revealBubbles(contactId, bubbles) {
     }
     hideTypingIndicator();
     refreshHomeIfVisible();
+    syncExtensionPrompt();
 }
 
 async function onSendClick() {
@@ -630,6 +780,7 @@ async function onSendClick() {
     const userMessage = addMessage(contactId, "user", text);
     if (activeContactId === contactId) appendMessageDom(userMessage);
     refreshHomeIfVisible();
+    syncExtensionPrompt();
 
     if (activeContactId === contactId) showTypingIndicator();
 
@@ -659,15 +810,15 @@ async function onSendClick() {
 // Обработчики контактов.
 // ---------------------------------------------------------------------------
 
-function onAddContactClick() {
-    const $input = $("#sp_new_contact_name");
+function onDialogAddContactClick() {
+    const $input = $("#sp_dialog_contact_name");
     const name = ($input.val() || "").trim();
     if (!name) {
         toastr.warning("Введите имя персонажа.");
         return;
     }
     addContact(name);
-    $input.val("");
+    closeAddContactDialog();
     renderView();
 }
 
@@ -755,6 +906,9 @@ function openPopup() {
 
 function onChatChanged() {
     if ($("#sp_overlay").length) closePopup();
+    // getChatKey() теперь укажет на новый чат — пересинхронизируем инъекцию под его
+    // собственные отмеченные контакты (или снимаем её, если в новом чате таких нет).
+    syncExtensionPrompt();
 }
 
 // ---------------------------------------------------------------------------
@@ -834,11 +988,19 @@ jQuery(async () => {
     // открывать/закрывать сколько угодно раз без повторного связывания.
     $(document).on("click", ".sp_close", closePopup);
     $(document).on("click", ".sp_back", goHome);
-    $(document).on("click", "#sp_add_contact_btn", onAddContactClick);
-    $(document).on("keydown", "#sp_new_contact_name", (event) => {
+    $(document).on("click", "#sp_open_add_contact", openAddContactDialog);
+    $(document).on("click", "#sp_dialog_cancel", closeAddContactDialog);
+    $(document).on("click", "#sp_dialog_add", onDialogAddContactClick);
+    $(document).on("click", "#sp_add_dialog_overlay", (event) => {
+        if (event.target.id === "sp_add_dialog_overlay") closeAddContactDialog();
+    });
+    $(document).on("keydown", "#sp_dialog_contact_name", (event) => {
         if (event.key === "Enter") {
             event.preventDefault();
-            onAddContactClick();
+            onDialogAddContactClick();
+        } else if (event.key === "Escape") {
+            event.preventDefault();
+            closeAddContactDialog();
         }
     });
     $(document).on("click", ".sp-contact-row", function (event) {
@@ -850,6 +1012,9 @@ jQuery(async () => {
         onDeleteContactClick($(this).data("contactId"));
     });
     $(document).on("click", ".sp_clear_thread", onClearThreadClick);
+    $(document).on("input", "#sp_include_in_roleplay", function () {
+        setContactIncludeInRoleplay(activeContactId, this.checked);
+    });
     $(document).on("click", "#sp_chat_send", onSendClick);
     $(document).on("keydown", "#sp_chat_input", (event) => {
         if (event.key === "Enter" && !event.shiftKey) {
@@ -875,4 +1040,7 @@ jQuery(async () => {
     `;
     $("#extensionsMenu").append(wandButtonHtml);
     $(document).on("click", "#sillyphone_wand_button", openPopup);
+
+    // На случай, если для этого чата уже были отмеченные контакты с прошлой сессии.
+    syncExtensionPrompt();
 });
