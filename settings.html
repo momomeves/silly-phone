@@ -1,0 +1,34 @@
+<div class="sillyphone-settings">
+    <div class="inline-drawer">
+        <div class="inline-drawer-toggle inline-drawer-header">
+            <b>SillyPhone</b>
+            <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
+        </div>
+        <div class="inline-drawer-content">
+            <label class="checkbox_label" for="sp_include_context">
+                <input id="sp_include_context" type="checkbox" />
+                <span>Учитывать историю ролевого чата при генерации ответа</span>
+            </label>
+
+            <label for="sp_context_messages">
+                <span>Сколько последних сообщений ролевого чата учитывать</span>
+            </label>
+            <input id="sp_context_messages" class="text_pole" type="number" min="1" max="100" step="1" />
+
+            <label class="checkbox_label" for="sp_include_lorebook">
+                <input id="sp_include_lorebook" type="checkbox" />
+                <span>Учитывать лорбук (мировую информацию) при генерации ответа</span>
+            </label>
+
+            <label for="sp_max_tokens">
+                <span>Максимум токенов на один ответ (все пузырьки сразу)</span>
+            </label>
+            <input id="sp_max_tokens" class="text_pole" type="number" min="50" max="32000" step="50" />
+
+            <label for="sp_phone_history_limit">
+                <span>Сколько последних сообщений переписки с контактом помнить</span>
+            </label>
+            <input id="sp_phone_history_limit" class="text_pole" type="number" min="2" max="200" step="1" />
+        </div>
+    </div>
+</div>

@@ -1,0 +1,878 @@
+// SillyPhone — расширение-мессенджер для SillyTavern. Кнопка на "волшебной палочке"
+// открывает окно телефона: список контактов (имена персонажей ролевого чата, в том
+// числе NPC без карточки) и переписку с каждым — модель отвечает от лица контакта,
+// опираясь на историю ролевого чата и лорбуки, и сама решает, на сколько сообщений
+// разбить ответ (1-10 пузырьков за один запрос).
+
+import { extension_settings, getContext, renderExtensionTemplateAsync } from "../../../extensions.js";
+import { saveSettingsDebounced } from "../../../../script.js";
+
+// Папку могут установить под любым именем (например, по имени репозитория при
+// установке по GitHub-ссылке), поэтому вычисляем путь динамически.
+const currentFolderPath = import.meta.url.substring(0, import.meta.url.lastIndexOf("/"));
+const extensionTemplatePath = currentFolderPath.split("/scripts/extensions/")[1];
+const extensionName = currentFolderPath.substring(currentFolderPath.lastIndexOf("/") + 1);
+
+const defaultSettings = {
+    includeContext: true,
+    contextMessages: 15,
+    includeLorebook: true,
+    maxTokens: 600,
+    phoneHistoryLimit: 20,
+};
+
+const MAX_BUBBLES = 10;
+const LONG_LINE_SPLIT_THRESHOLD = 400;
+const LONG_LINE_CHUNK_TARGET = 220;
+
+let currentView = "home"; // "home" | "chat"
+let activeContactId = null;
+const inFlightContacts = new Set(); // id контактов, для которых сейчас идёт генерация ответа
+
+// ---------------------------------------------------------------------------
+// Настройки и хранилище (данные телефона лежат внутри extension_settings,
+// изолированные по ключу текущего ролевого чата — так у каждого чата свой
+// телефон без обращения к отдельному API chat_metadata).
+// ---------------------------------------------------------------------------
+
+function ensureSettings() {
+    extension_settings[extensionName] = extension_settings[extensionName] || {};
+    const settings = extension_settings[extensionName];
+
+    if (settings.includeContext === undefined) settings.includeContext = defaultSettings.includeContext;
+    if (settings.contextMessages === undefined) settings.contextMessages = defaultSettings.contextMessages;
+    if (settings.includeLorebook === undefined) settings.includeLorebook = defaultSettings.includeLorebook;
+    if (settings.maxTokens === undefined) settings.maxTokens = defaultSettings.maxTokens;
+    if (settings.phoneHistoryLimit === undefined) settings.phoneHistoryLimit = defaultSettings.phoneHistoryLimit;
+    if (!settings.chats || typeof settings.chats !== "object") settings.chats = {};
+
+    return settings;
+}
+
+function getChatKey() {
+    const context = getContext();
+    return String(context.groupId || context.chatId || "no-chat");
+}
+
+function getChatBucket(key) {
+    const settings = ensureSettings();
+    let bucket = settings.chats[key];
+
+    if (!bucket) {
+        bucket = { contacts: [], messages: {} };
+        settings.chats[key] = bucket;
+    }
+    if (!Array.isArray(bucket.contacts)) bucket.contacts = [];
+    if (!bucket.messages || typeof bucket.messages !== "object") bucket.messages = {};
+
+    return bucket;
+}
+
+function getContacts() {
+    return getChatBucket(getChatKey()).contacts;
+}
+
+function getContactById(id) {
+    return getContacts().find((c) => c.id === id) || null;
+}
+
+function getMessages(contactId) {
+    const bucket = getChatBucket(getChatKey());
+    if (!Array.isArray(bucket.messages[contactId])) bucket.messages[contactId] = [];
+    return bucket.messages[contactId];
+}
+
+function getLastMessage(contactId) {
+    const messages = getMessages(contactId);
+    return messages.length ? messages[messages.length - 1] : null;
+}
+
+function generateId() {
+    return `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function addContact(name) {
+    const trimmed = name.trim();
+    if (!trimmed) return null;
+
+    const contacts = getContacts();
+    const existing = contacts.find((c) => c.name.toLowerCase() === trimmed.toLowerCase());
+    if (existing) return existing;
+
+    const contact = { id: generateId(), name: trimmed, color: colorForName(trimmed), createdAt: Date.now() };
+    contacts.push(contact);
+    saveSettingsDebounced();
+    return contact;
+}
+
+function removeContact(contactId) {
+    const bucket = getChatBucket(getChatKey());
+    bucket.contacts = bucket.contacts.filter((c) => c.id !== contactId);
+    delete bucket.messages[contactId];
+    saveSettingsDebounced();
+}
+
+function addMessage(contactId, sender, text) {
+    const messages = getMessages(contactId);
+    const message = { id: generateId(), sender, text, timestamp: Date.now() };
+    messages.push(message);
+    saveSettingsDebounced();
+    return message;
+}
+
+function clearContactMessages(contactId) {
+    const bucket = getChatBucket(getChatKey());
+    bucket.messages[contactId] = [];
+    saveSettingsDebounced();
+}
+
+// ---------------------------------------------------------------------------
+// Определение личности контакта: ищем карточку персонажа среди участников
+// текущего чата/группы, затем среди всех импортированных персонажей. Если
+// карточки нет — это NPC без карточки, модель ведёт его по контексту чата и лорбуку.
+// ---------------------------------------------------------------------------
+
+function normalizeName(s) {
+    return (s || "").trim().toLowerCase();
+}
+
+function getKnownCharacters() {
+    const context = getContext();
+    const allCharacters = Array.isArray(context.characters) ? context.characters : [];
+
+    if (context.groupId && Array.isArray(context.groups)) {
+        const group = context.groups.find((g) => g.id === context.groupId);
+        if (group && Array.isArray(group.members)) {
+            const members = group.members.map((avatar) => allCharacters.find((c) => c.avatar === avatar)).filter(Boolean);
+            if (members.length) return members;
+        }
+    }
+
+    const idx = Number(context.characterId);
+    if (Number.isInteger(idx) && allCharacters[idx]) return [allCharacters[idx]];
+
+    return [];
+}
+
+function findCharacterMatch(name, list) {
+    const target = normalizeName(name);
+    if (!target || !Array.isArray(list) || list.length === 0) return null;
+
+    let match = list.find((c) => normalizeName(c?.name) === target);
+    if (match) return match;
+
+    match = list.find((c) => {
+        const n = normalizeName(c?.name);
+        return n && (n.includes(target) || target.includes(n));
+    });
+    return match || null;
+}
+
+function resolveCharacterCard(name) {
+    const scoped = getKnownCharacters();
+    let match = findCharacterMatch(name, scoped);
+    if (match) return match;
+
+    const context = getContext();
+    const all = Array.isArray(context.characters) ? context.characters : [];
+    return findCharacterMatch(name, all);
+}
+
+// Карточки бывают в разных форматах (плоские поля / вложенные в data для v2) —
+// проверяем оба варианта.
+function cardField(card, field) {
+    return card?.[field] || card?.data?.[field] || "";
+}
+
+// ---------------------------------------------------------------------------
+// Построение контекста для генерации: история ролевого чата, лорбук, и
+// история переписки с этим же контактом в телефоне (для связности диалога).
+// ---------------------------------------------------------------------------
+
+function buildRoleplayContextSnippet() {
+    const settings = ensureSettings();
+    if (!settings.includeContext) return "";
+
+    const context = getContext();
+    const chat = Array.isArray(context.chat) ? context.chat : [];
+    const recent = chat
+        .slice(-settings.contextMessages)
+        .map((m) => `${m.name}: ${m.mes}`)
+        .join("\n");
+
+    return recent ? `История основного ролевого чата (кто есть кто и что происходит по сюжету):\n${recent}\n\n` : "";
+}
+
+// generateRaw() не подмешивает лорбук сам — сканируем тот же срез чата вручную
+// через штатный метод SillyTavern. isDryRun=true, чтобы не тратить одноразовые
+// срабатывания записей лорбука.
+async function buildWorldInfoSnippet() {
+    const settings = ensureSettings();
+    if (!settings.includeLorebook) return "";
+
+    const context = getContext();
+    if (typeof context.getWorldInfoPrompt !== "function") return "";
+
+    try {
+        const recentChat = (Array.isArray(context.chat) ? context.chat : []).slice(-settings.contextMessages);
+        const result = await context.getWorldInfoPrompt(recentChat, context.maxContext, true);
+        const worldInfoText = result?.worldInfoString?.trim();
+        return worldInfoText ? `Мировая информация (лорбук), которая может быть уместна:\n${worldInfoText}\n\n` : "";
+    } catch (error) {
+        console.error("[SillyPhone] world info lookup failed", error);
+        return "";
+    }
+}
+
+function buildPhoneHistorySnippet(contact) {
+    const settings = ensureSettings();
+    const messages = getMessages(contact.id).slice(-settings.phoneHistoryLimit);
+    if (messages.length === 0) return "";
+
+    const context = getContext();
+    const userName = context.name1 || "Пользователь";
+    const lines = messages.map((m) => `${m.sender === "user" ? userName : contact.name}: ${m.text}`);
+
+    return `Предыдущая переписка в мессенджере с ${contact.name} (для связности диалога):\n${lines.join("\n")}\n\n`;
+}
+
+// ---------------------------------------------------------------------------
+// Генерация ответа.
+// ---------------------------------------------------------------------------
+
+function buildSystemPrompt(contact, card) {
+    const context = getContext();
+    const userName = context.name1 || "Пользователь";
+    const lines = [];
+
+    lines.push(
+        `Ты играешь роль персонажа по имени "${contact.name}" в переписке через мессенджер на телефоне с пользователем по имени "${userName}", в рамках их совместной текстовой ролевой игры.`,
+    );
+
+    if (card) {
+        const description = cardField(card, "description");
+        const personality = cardField(card, "personality");
+        const scenario = cardField(card, "scenario");
+        const mesExample = cardField(card, "mes_example");
+
+        lines.push(`Вот описание персонажа "${contact.name}" — строго придерживайся его характера и манеры речи:`);
+        if (description) lines.push(`Описание: ${description}`);
+        if (personality) lines.push(`Черты характера: ${personality}`);
+        if (scenario) lines.push(`Сценарий/контекст: ${scenario}`);
+        if (mesExample) lines.push(`Примеры реплик персонажа (только для стиля речи, не копируй дословно): ${mesExample}`);
+    } else {
+        lines.push(
+            "У этого персонажа нет отдельной карточки. Определи его характер, манеру речи и роль исключительно по истории ролевого чата и мировой информации ниже — оставайся последовательным с тем, что о нём уже известно по сюжету.",
+        );
+    }
+
+    lines.push("Формат ответа — ОЧЕНЬ ВАЖНО:");
+    lines.push("- Отвечай только текстом сообщений от лица персонажа, как будто пишешь в мессенджере (SMS/чат).");
+    lines.push("- Раздели ответ на отдельные сообщения-пузырьки — каждое сообщение с новой строки.");
+    lines.push(
+        `- Сам реши, сколько нужно пузырьков (от 1 до ${MAX_BUBBLES}), исходя из того, как реальный человек печатал бы это в переписке — не дроби на пузыри каждое предложение и не пиши всё одним гигантским сообщением без необходимости.`,
+    );
+    lines.push("- Не добавляй имя персонажа или иные подписи в начале строк, не используй markdown-разметку (никаких **, #, [] и т.п.), не нумеруй сообщения.");
+    lines.push(
+        "- Можно использовать эмодзи, разговорные сокращения, многоточия — как в живой переписке. Изредка можно описать короткое действие в звёздочках (*смеётся*), но это переписка, а не литературное повествование, так что основным должен быть именно текст сообщений.",
+    );
+    lines.push("- Пиши на русском языке, если по сюжету персонаж не должен использовать другой язык.");
+
+    return lines.join("\n");
+}
+
+async function buildUserPrompt(contact, userText) {
+    const context = getContext();
+    const userName = context.name1 || "Пользователь";
+
+    const roleplaySnippet = buildRoleplayContextSnippet();
+    const worldInfoSnippet = await buildWorldInfoSnippet();
+    const historySnippet = buildPhoneHistorySnippet(contact);
+
+    return `${roleplaySnippet}${worldInfoSnippet}${historySnippet}Новое сообщение от ${userName} в переписке: ${userText}\n\nОтветь как ${contact.name}, следуя формату из системного промпта.`;
+}
+
+async function callLLM(systemPrompt, prompt, maxTokens) {
+    const context = getContext();
+    const responseLength = Number.isFinite(maxTokens) && maxTokens > 0 ? maxTokens : undefined;
+
+    if (typeof context.generateRaw === "function") {
+        return await context.generateRaw({ systemPrompt, prompt, responseLength });
+    }
+    // Фолбэк для старых версий клиента, где generateRaw ещё не было.
+    return await context.generateQuietPrompt({ quietPrompt: `${systemPrompt}\n\n${prompt}`, responseLength });
+}
+
+function escapeRegExp(s) {
+    return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function stripLinePrefix(line, contactName) {
+    const pattern = new RegExp(`^${escapeRegExp(contactName)}\\s*[:\\-—]\\s*`, "i");
+    return line.replace(pattern, "");
+}
+
+function stripBullet(line) {
+    return line.replace(/^[-*•]\s+/, "");
+}
+
+// Фолбэк на случай, если модель проигнорировала построчный формат и вернула
+// один сплошной абзац — режем по границам предложений, чтобы не показывать
+// одну гигантскую "простыню" вместо переписки.
+function splitLongLine(line) {
+    if (line.length <= LONG_LINE_SPLIT_THRESHOLD) return [line];
+
+    const sentences = line.split(/(?<=[.!?…])\s+/).filter(Boolean);
+    if (sentences.length <= 1) return [line];
+
+    const chunks = [];
+    let buffer = "";
+    for (const sentence of sentences) {
+        if (buffer && (buffer + " " + sentence).trim().length > LONG_LINE_CHUNK_TARGET) {
+            chunks.push(buffer.trim());
+            buffer = sentence;
+        } else {
+            buffer = buffer ? `${buffer} ${sentence}` : sentence;
+        }
+    }
+    if (buffer.trim()) chunks.push(buffer.trim());
+
+    return chunks;
+}
+
+function parseBubbles(raw, contactName) {
+    if (!raw) return [];
+
+    let lines = raw
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean)
+        .map((l) => stripBullet(stripLinePrefix(l, contactName)).trim())
+        .filter(Boolean);
+
+    if (lines.length === 0) return [];
+    if (lines.length === 1) lines = splitLongLine(lines[0]);
+
+    return lines.slice(0, MAX_BUBBLES);
+}
+
+async function generateReply(contactId, userText) {
+    const contact = getContactById(contactId);
+    if (!contact) return [];
+
+    const settings = ensureSettings();
+    const card = resolveCharacterCard(contact.name);
+    const systemPrompt = buildSystemPrompt(contact, card);
+    const prompt = await buildUserPrompt(contact, userText);
+
+    const raw = ((await callLLM(systemPrompt, prompt, settings.maxTokens)) || "").trim();
+    return parseBubbles(raw, contact.name);
+}
+
+// ---------------------------------------------------------------------------
+// Рендер.
+// ---------------------------------------------------------------------------
+
+function escapeHtml(text) {
+    return $("<div>").text(text ?? "").html();
+}
+
+function colorForName(name) {
+    let hash = 0;
+    const s = String(name || "");
+    for (let i = 0; i < s.length; i++) {
+        hash = (hash * 31 + s.charCodeAt(i)) | 0;
+    }
+    const hue = Math.abs(hash) % 360;
+    return `hsl(${hue}, 55%, 42%)`;
+}
+
+function avatarInitial(name) {
+    const trimmed = (name || "").trim();
+    if (!trimmed) return "?";
+    return Array.from(trimmed)[0].toLocaleUpperCase();
+}
+
+function formatClockTime(timestamp) {
+    return new Date(timestamp).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
+function formatPreviewTime(timestamp) {
+    const d = new Date(timestamp);
+    const now = new Date();
+    const sameDay = d.toDateString() === now.toDateString();
+    return sameDay ? formatClockTime(timestamp) : d.toLocaleDateString([], { day: "2-digit", month: "2-digit" });
+}
+
+function renderAvatar(contact) {
+    return `<div class="sp-avatar" style="background:${contact.color || colorForName(contact.name)}">${escapeHtml(avatarInitial(contact.name))}</div>`;
+}
+
+function renderContactRow(contact) {
+    const last = getLastMessage(contact.id);
+    const preview = last
+        ? escapeHtml(last.text.length > 40 ? `${last.text.slice(0, 40)}…` : last.text)
+        : '<span class="sp-contact-preview-empty">Нет сообщений</span>';
+    const time = last ? formatPreviewTime(last.timestamp) : "";
+
+    return `
+        <div class="sp-contact-row" data-contact-id="${contact.id}">
+            ${renderAvatar(contact)}
+            <div class="sp-contact-info">
+                <div class="sp-contact-name">${escapeHtml(contact.name)}</div>
+                <div class="sp-contact-preview">${preview}</div>
+            </div>
+            <div class="sp-contact-meta">
+                <span class="sp-contact-time">${escapeHtml(time)}</span>
+                <button type="button" class="sp-contact-delete" title="Удалить контакт" data-contact-id="${contact.id}"><i class="fa-solid fa-trash"></i></button>
+            </div>
+        </div>
+    `;
+}
+
+function renderContactSuggestions() {
+    const known = getKnownCharacters();
+    const existingNames = new Set(getContacts().map((c) => c.name.toLowerCase()));
+
+    const options = known
+        .map((c) => c?.name)
+        .filter(Boolean)
+        .filter((name, idx, arr) => arr.indexOf(name) === idx)
+        .filter((name) => !existingNames.has(name.toLowerCase()))
+        .map((name) => `<option value="${escapeHtml(name)}"></option>`)
+        .join("");
+
+    return options;
+}
+
+function renderHome() {
+    const contacts = getContacts();
+    const listHtml = contacts.length
+        ? contacts
+              .slice()
+              .sort((a, b) => (getLastMessage(b.id)?.timestamp || b.createdAt) - (getLastMessage(a.id)?.timestamp || a.createdAt))
+              .map(renderContactRow)
+              .join("")
+        : '<div class="sp-empty">Пока нет контактов — добавьте первый ниже.</div>';
+
+    return `
+        <div id="sp_modal_header" class="sp-header">
+            <span class="sp-header-title"><i class="fa-solid fa-comment-sms"></i> Сообщения</span>
+            <i class="fa-solid fa-xmark sp_close" title="Закрыть"></i>
+        </div>
+        <div class="sp-body">
+            <div class="sp-contact-list">${listHtml}</div>
+            <div class="sp-add-contact">
+                <input id="sp_new_contact_name" class="text_pole" type="text" list="sp_contact_suggestions" placeholder="Имя персонажа" />
+                <datalist id="sp_contact_suggestions">${renderContactSuggestions()}</datalist>
+                <button type="button" id="sp_add_contact_btn" class="menu_button"><i class="fa-solid fa-plus"></i> Добавить контакт</button>
+            </div>
+        </div>
+    `;
+}
+
+function renderMessageBubble(message, animate) {
+    const isUser = message.sender === "user";
+    const cls = `sp-bubble ${isUser ? "sp-bubble-user" : "sp-bubble-contact"}${animate ? " sp-bubble-appear" : ""}`;
+
+    return `
+        <div class="${cls}" data-message-id="${message.id}">
+            <div class="sp-bubble-text">${escapeHtml(message.text)}</div>
+            <div class="sp-bubble-time">${escapeHtml(formatClockTime(message.timestamp))}</div>
+        </div>
+    `;
+}
+
+function renderTypingIndicator() {
+    return `
+        <div id="sp_typing_indicator" class="sp-bubble sp-bubble-contact sp-typing" style="display:none;">
+            <div class="sp-typing-dots"><span></span><span></span><span></span></div>
+        </div>
+    `;
+}
+
+function renderChatMessagesHtml(contact) {
+    const messages = getMessages(contact.id);
+    const body = messages.length
+        ? messages.map((m) => renderMessageBubble(m, false)).join("")
+        : '<div class="sp-empty">Начните переписку — напишите первое сообщение.</div>';
+
+    return body + renderTypingIndicator();
+}
+
+function renderChatScreen(contact) {
+    return `
+        <div id="sp_modal_header" class="sp-header">
+            <i class="fa-solid fa-arrow-left sp_back" title="Назад"></i>
+            ${renderAvatar(contact)}
+            <span class="sp-header-title sp-header-contact-name">${escapeHtml(contact.name)}</span>
+            <i class="fa-solid fa-trash-can sp_clear_thread" title="Очистить переписку"></i>
+            <i class="fa-solid fa-xmark sp_close" title="Закрыть"></i>
+        </div>
+        <div class="sp-body sp-chat-body">
+            <div id="sp_chat_messages" class="sp-chat-messages">${renderChatMessagesHtml(contact)}</div>
+            <div class="sp-chat-input-row">
+                <textarea id="sp_chat_input" class="text_pole" rows="1" placeholder="Сообщение…"></textarea>
+                <button type="button" id="sp_chat_send" class="menu_button" title="Отправить"><i class="fa-solid fa-paper-plane"></i></button>
+            </div>
+        </div>
+    `;
+}
+
+function renderView() {
+    const $content = $("#sp_modal_content");
+    if (!$content.length) return;
+
+    if (currentView === "chat" && activeContactId && !getContactById(activeContactId)) {
+        currentView = "home";
+        activeContactId = null;
+    }
+
+    if (currentView === "chat" && activeContactId) {
+        $content.html(renderChatScreen(getContactById(activeContactId)));
+        scrollChatToBottom(false);
+    } else {
+        currentView = "home";
+        $content.html(renderHome());
+    }
+}
+
+function goHome() {
+    currentView = "home";
+    activeContactId = null;
+    renderView();
+}
+
+function openContact(contactId) {
+    if (!getContactById(contactId)) return;
+    currentView = "chat";
+    activeContactId = contactId;
+    renderView();
+    $("#sp_chat_input").trigger("focus");
+}
+
+function scrollChatToBottom(smooth) {
+    const el = document.getElementById("sp_chat_messages");
+    if (!el) return;
+    if (smooth) el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+    else el.scrollTop = el.scrollHeight;
+}
+
+function refreshHomeIfVisible() {
+    if (currentView === "home" && $("#sp_overlay").length) renderView();
+}
+
+function showTypingIndicator() {
+    const $el = $("#sp_typing_indicator");
+    if ($el.length) {
+        $el.show();
+        scrollChatToBottom(true);
+    }
+}
+
+function hideTypingIndicator() {
+    $("#sp_typing_indicator").hide();
+}
+
+function appendMessageDom(message) {
+    const $messages = $("#sp_chat_messages");
+    if (!$messages.length) return;
+    $(".sp-empty", $messages).remove();
+    $("#sp_typing_indicator").before(renderMessageBubble(message, true));
+    scrollChatToBottom(true);
+}
+
+// ---------------------------------------------------------------------------
+// Отправка сообщения и имитация "печатает…" с постепенным появлением пузырьков.
+// ---------------------------------------------------------------------------
+
+function sleep(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function computeTypingDelay(text) {
+    const base = 450;
+    const perChar = 16;
+    return base + Math.min(1600, text.length * perChar);
+}
+
+async function revealBubbles(contactId, bubbles) {
+    for (const bubbleText of bubbles) {
+        const isActive = () => activeContactId === contactId && currentView === "chat";
+
+        if (isActive()) showTypingIndicator();
+        await sleep(computeTypingDelay(bubbleText));
+
+        const message = addMessage(contactId, "contact", bubbleText);
+        if (isActive()) {
+            hideTypingIndicator();
+            appendMessageDom(message);
+        }
+    }
+    hideTypingIndicator();
+    refreshHomeIfVisible();
+}
+
+async function onSendClick() {
+    const contactId = activeContactId;
+    const contact = getContactById(contactId);
+    if (!contact) return;
+    if (inFlightContacts.has(contactId)) return;
+
+    const $input = $("#sp_chat_input");
+    const text = ($input.val() || "").trim();
+    if (!text) return;
+
+    inFlightContacts.add(contactId);
+    $input.val("").prop("disabled", true).css("height", "");
+    $("#sp_chat_send").prop("disabled", true);
+
+    const userMessage = addMessage(contactId, "user", text);
+    if (activeContactId === contactId) appendMessageDom(userMessage);
+    refreshHomeIfVisible();
+
+    if (activeContactId === contactId) showTypingIndicator();
+
+    try {
+        const bubbles = await generateReply(contactId, text);
+        if (bubbles.length === 0) {
+            if (activeContactId === contactId) hideTypingIndicator();
+            toastr.warning("Модель не вернула ответ. Попробуйте ещё раз.");
+        } else {
+            await revealBubbles(contactId, bubbles);
+        }
+    } catch (error) {
+        console.error("[SillyPhone] generation failed", error);
+        if (activeContactId === contactId) hideTypingIndicator();
+        toastr.error(`Не удалось получить ответ: ${error?.message || String(error)}`);
+    } finally {
+        inFlightContacts.delete(contactId);
+        if (activeContactId === contactId) {
+            $input.prop("disabled", false);
+            $("#sp_chat_send").prop("disabled", false);
+            $input.trigger("focus");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Обработчики контактов.
+// ---------------------------------------------------------------------------
+
+function onAddContactClick() {
+    const $input = $("#sp_new_contact_name");
+    const name = ($input.val() || "").trim();
+    if (!name) {
+        toastr.warning("Введите имя персонажа.");
+        return;
+    }
+    addContact(name);
+    $input.val("");
+    renderView();
+}
+
+function onDeleteContactClick(id) {
+    const contact = getContactById(id);
+    if (!contact) return;
+    if (!confirm(`Удалить контакт "${contact.name}" и всю переписку с ним? Действие необратимо.`)) return;
+    removeContact(id);
+    renderView();
+}
+
+function onClearThreadClick() {
+    if (!activeContactId) return;
+    const contact = getContactById(activeContactId);
+    if (!contact) return;
+    if (!confirm(`Очистить всю переписку с "${contact.name}"? Действие необратимо.`)) return;
+    clearContactMessages(activeContactId);
+    renderView();
+}
+
+// ---------------------------------------------------------------------------
+// Оверлей: позиционирование под мобильный visualViewport (адресная строка и
+// экранная клавиатура могут сдвигать "видимую" область относительно того, что
+// браузер считает layout viewport при position:fixed;inset:0) + открытие/закрытие.
+// ---------------------------------------------------------------------------
+
+function positionOverlayToVisualViewport() {
+    const vv = window.visualViewport;
+    const $overlay = $("#sp_overlay");
+    if (!vv || !$overlay.length) return;
+
+    $overlay.css({
+        top: `${vv.offsetTop}px`,
+        left: `${vv.offsetLeft}px`,
+        width: `${vv.width}px`,
+        height: `${vv.height}px`,
+    });
+}
+
+function bindViewportTracking() {
+    if (!window.visualViewport) return;
+    window.visualViewport.addEventListener("resize", positionOverlayToVisualViewport);
+    window.visualViewport.addEventListener("scroll", positionOverlayToVisualViewport);
+}
+
+function unbindViewportTracking() {
+    if (!window.visualViewport) return;
+    window.visualViewport.removeEventListener("resize", positionOverlayToVisualViewport);
+    window.visualViewport.removeEventListener("scroll", positionOverlayToVisualViewport);
+}
+
+function closePopup() {
+    $("#sp_overlay").remove();
+    $(document).off("keydown.sp");
+    unbindViewportTracking();
+}
+
+function openPopup() {
+    $("#sp_overlay").remove();
+    currentView = "home";
+    activeContactId = null;
+
+    const html = `
+        <div id="sp_overlay">
+            <div id="sp_modal">
+                <div id="sp_modal_content"></div>
+            </div>
+        </div>
+    `;
+
+    $("body").append(html);
+    renderView();
+    positionOverlayToVisualViewport();
+    bindViewportTracking();
+
+    $("#sp_overlay").on("click", (event) => {
+        if (event.target.id === "sp_overlay") closePopup();
+    });
+    $(document)
+        .off("keydown.sp")
+        .on("keydown.sp", (event) => {
+            if (event.key === "Escape") closePopup();
+        });
+}
+
+function onChatChanged() {
+    if ($("#sp_overlay").length) closePopup();
+}
+
+// ---------------------------------------------------------------------------
+// Панель настроек.
+// ---------------------------------------------------------------------------
+
+function loadSettingsUi() {
+    const settings = ensureSettings();
+    $("#sp_include_context").prop("checked", settings.includeContext);
+    $("#sp_context_messages").val(settings.contextMessages);
+    $("#sp_include_lorebook").prop("checked", settings.includeLorebook);
+    $("#sp_max_tokens").val(settings.maxTokens);
+    $("#sp_phone_history_limit").val(settings.phoneHistoryLimit);
+}
+
+function onIncludeContextInput(event) {
+    ensureSettings().includeContext = Boolean($(event.target).prop("checked"));
+    saveSettingsDebounced();
+}
+
+function onContextMessagesInput(event) {
+    let value = parseInt($(event.target).val(), 10);
+    if (Number.isNaN(value)) value = defaultSettings.contextMessages;
+    value = Math.min(100, Math.max(1, value));
+    $(event.target).val(value);
+    ensureSettings().contextMessages = value;
+    saveSettingsDebounced();
+}
+
+function onIncludeLorebookInput(event) {
+    ensureSettings().includeLorebook = Boolean($(event.target).prop("checked"));
+    saveSettingsDebounced();
+}
+
+function onMaxTokensInput(event) {
+    let value = parseInt($(event.target).val(), 10);
+    if (Number.isNaN(value)) value = defaultSettings.maxTokens;
+    value = Math.min(32000, Math.max(50, value));
+    $(event.target).val(value);
+    ensureSettings().maxTokens = value;
+    saveSettingsDebounced();
+}
+
+function onPhoneHistoryLimitInput(event) {
+    let value = parseInt($(event.target).val(), 10);
+    if (Number.isNaN(value)) value = defaultSettings.phoneHistoryLimit;
+    value = Math.min(200, Math.max(2, value));
+    $(event.target).val(value);
+    ensureSettings().phoneHistoryLimit = value;
+    saveSettingsDebounced();
+}
+
+// ---------------------------------------------------------------------------
+// Инициализация.
+// ---------------------------------------------------------------------------
+
+jQuery(async () => {
+    ensureSettings();
+
+    try {
+        const settingsHtml = await renderExtensionTemplateAsync(extensionTemplatePath, "settings");
+        $("#extensions_settings2").append(settingsHtml);
+        loadSettingsUi();
+    } catch (error) {
+        // Панель настроек — не критична для основной функции (кнопка на палочке),
+        // поэтому ошибку тут не даём остановить остальную инициализацию.
+        console.error("[SillyPhone] failed to load settings panel", error);
+    }
+
+    $("#sp_include_context").on("input", onIncludeContextInput);
+    $("#sp_context_messages").on("input", onContextMessagesInput);
+    $("#sp_include_lorebook").on("input", onIncludeLorebookInput);
+    $("#sp_max_tokens").on("input", onMaxTokensInput);
+    $("#sp_phone_history_limit").on("input", onPhoneHistoryLimitInput);
+
+    // Делегированные обработчики — вешаем один раз на document, попап можно
+    // открывать/закрывать сколько угодно раз без повторного связывания.
+    $(document).on("click", ".sp_close", closePopup);
+    $(document).on("click", ".sp_back", goHome);
+    $(document).on("click", "#sp_add_contact_btn", onAddContactClick);
+    $(document).on("keydown", "#sp_new_contact_name", (event) => {
+        if (event.key === "Enter") {
+            event.preventDefault();
+            onAddContactClick();
+        }
+    });
+    $(document).on("click", ".sp-contact-row", function (event) {
+        if ($(event.target).closest(".sp-contact-delete").length) return;
+        openContact($(this).data("contactId"));
+    });
+    $(document).on("click", ".sp-contact-delete", function (event) {
+        event.stopPropagation();
+        onDeleteContactClick($(this).data("contactId"));
+    });
+    $(document).on("click", ".sp_clear_thread", onClearThreadClick);
+    $(document).on("click", "#sp_chat_send", onSendClick);
+    $(document).on("keydown", "#sp_chat_input", (event) => {
+        if (event.key === "Enter" && !event.shiftKey) {
+            event.preventDefault();
+            onSendClick();
+        }
+    });
+    $(document).on("input", "#sp_chat_input", function () {
+        this.style.height = "auto";
+        this.style.height = `${Math.min(120, this.scrollHeight)}px`;
+    });
+
+    const context = getContext();
+    if (context.eventSource && context.event_types?.CHAT_CHANGED) {
+        context.eventSource.on(context.event_types.CHAT_CHANGED, onChatChanged);
+    }
+
+    const wandButtonHtml = `
+        <div id="sillyphone_wand_button" class="list-group-item flex-container flexGap5" title="SillyPhone">
+            <i class="fa-solid fa-mobile-screen-button extensionsMenuExtensionButton"></i>
+            <span>Телефон</span>
+        </div>
+    `;
+    $("#extensionsMenu").append(wandButtonHtml);
+    $(document).on("click", "#sillyphone_wand_button", openPopup);
+});
