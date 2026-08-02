@@ -191,6 +191,30 @@
     flex-shrink: 0;
 }
 
+/* --- Непрочитанные входящие --- */
+
+.sp-contact-row-unread .sp-contact-name {
+    font-weight: 700;
+}
+
+.sp-contact-row-unread .sp-contact-preview {
+    opacity: 1;
+}
+
+.sp-unread-badge {
+    min-width: 18px;
+    height: 18px;
+    padding: 0 5px;
+    border-radius: 999px;
+    background: #e0483d;
+    color: #fff;
+    font-size: 0.7em;
+    font-weight: 700;
+    line-height: 18px;
+    text-align: center;
+    flex-shrink: 0;
+}
+
 .sp-contact-preview {
     font-size: 0.85em;
     opacity: 0.7;
@@ -404,5 +428,114 @@
 }
 
 #sp_chat_send {
+    flex-shrink: 0;
+}
+
+/* ---------------------------------------------------------------------------
+ * Пуш-уведомления о входящих. Живут ВНЕ #sp_overlay (см. ensurePushContainer в
+ * index.js) — уведомление обязано появляться именно тогда, когда телефон закрыт,
+ * поэтому и стили здесь не вложены в #sp_overlay, а z-index выше оверлея.
+ * ------------------------------------------------------------------------ */
+
+#sp_push_container,
+#sp_push_container * {
+    box-sizing: border-box;
+}
+
+#sp_push_container {
+    position: fixed;
+    top: 12px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 10000;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    width: calc(100% - 24px);
+    max-width: 380px;
+    pointer-events: none;
+}
+
+.sp-push {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 10px 12px;
+    border-radius: 14px;
+    background: var(--SmartThemeBlurTintColor, #24242c);
+    color: var(--SmartThemeBodyColor, #e0e0e0);
+    border: 1px solid var(--SmartThemeBorderColor, #444);
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+    cursor: pointer;
+    pointer-events: auto;
+    animation: sp-push-in 0.25s ease;
+}
+
+.sp-push:hover {
+    border-color: var(--SmartThemeQuoteColor, #3a6ea5);
+}
+
+.sp-push-body {
+    flex: 1;
+    min-width: 0;
+}
+
+.sp-push-title {
+    font-size: 0.7em;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    opacity: 0.6;
+}
+
+.sp-push-name {
+    font-weight: 700;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.sp-push-text {
+    font-size: 0.85em;
+    opacity: 0.8;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.sp-push-leaving {
+    animation: sp-push-out 0.3s ease forwards;
+}
+
+@keyframes sp-push-in {
+    from {
+        opacity: 0;
+        transform: translateY(-14px);
+    }
+    to {
+        opacity: 1;
+        transform: translateY(0);
+    }
+}
+
+@keyframes sp-push-out {
+    to {
+        opacity: 0;
+        transform: translateY(-14px);
+    }
+}
+
+/* Точка непрочитанного на пункте "Телефон" в меню волшебной палочки. Пуш висит
+   всего пару секунд, а этот индикатор держится, пока сообщение не прочитано. */
+#sillyphone_wand_button {
+    position: relative;
+}
+
+.sp-wand-unread {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: #e0483d;
+    margin-left: auto;
+    align-self: center;
     flex-shrink: 0;
 }

@@ -32,6 +32,9 @@ const defaultSettings = {
     // моменту уже получен целиком, так что это чистая косметика — 0 отключает
     // задержку совсем и все пузырьки появляются сразу.
     bubbleDelay: 350,
+    // Шанс (в процентах), что после очередного ответа в основном ролевом чате
+    // кто-то сам напишет в телефон. 0 полностью выключает фичу.
+    incomingChance: 15,
 };
 
 const MAX_BUBBLES = 10;
@@ -47,6 +50,21 @@ const CUSTOM_API_TIMEOUT_MS = 180000;
 // разрешаем переиспользовать недавний результат скана.
 const WORLD_INFO_CACHE_TTL_MS = 30000;
 
+// Авто-сообщения: сколько сообщений ролевки показывать модели, когда она решает,
+// кто и что напишет. Намеренно меньше, чем для обычной переписки — это
+// дополнительный запрос поверх каждого удачного броска кубика, и платить за него
+// полным контекстом было бы дорого.
+const AUTO_MESSAGE_CONTEXT_MESSAGES = 5;
+
+// Сколько висит пуш-уведомление о новом входящем.
+const PUSH_NOTIFICATION_MS = 3000;
+
+// При загрузке чата SillyTavern отрисовывает уже существующие сообщения, и
+// событие "пришёл ответ персонажа" может прилететь пачкой. Столько миллисекунд
+// после смены чата игнорируем такие события, иначе открытие любого чата
+// оборачивалось бы шквалом авто-сообщений.
+const CHAT_LOAD_SUPPRESS_MS = 1500;
+
 // Ключ и глубина инъекции переписки в промпт основного ролевого чата — тот же
 // механизм (setExtensionPrompt), что использует sillynotes для своих записей.
 const EXTENSION_PROMPT_KEY = "sillyphone_context";
@@ -55,6 +73,12 @@ const EXTENSION_PROMPT_DEPTH = 4;
 let currentView = "home"; // "home" | "chat"
 let activeContactId = null;
 const inFlightContacts = new Set(); // id контактов, для которых сейчас идёт генерация ответа
+
+// Состояние авто-сообщений (только в памяти — восстанавливать его между сессиями
+// не нужно и не нужно захламлять им настройки).
+let autoMessageInFlight = false;
+let lastHandledMessageIndex = null; // чтобы свайп/перегенерация не бросали кубик заново
+let suppressAutoMessagesUntil = 0; // см. CHAT_LOAD_SUPPRESS_MS
 
 // ---------------------------------------------------------------------------
 // Настройки и хранилище (данные телефона лежат внутри extension_settings,
@@ -77,6 +101,7 @@ function ensureSettings() {
     if (settings.customApiModel === undefined) settings.customApiModel = defaultSettings.customApiModel;
     if (settings.customApiKey === undefined) settings.customApiKey = defaultSettings.customApiKey;
     if (settings.bubbleDelay === undefined) settings.bubbleDelay = defaultSettings.bubbleDelay;
+    if (settings.incomingChance === undefined) settings.incomingChance = defaultSettings.incomingChance;
     if (!settings.chats || typeof settings.chats !== "object") settings.chats = {};
 
     return settings;
@@ -138,10 +163,51 @@ function addContact(name) {
         color: colorForName(trimmed),
         createdAt: Date.now(),
         includeInRoleplay: false,
+        unreadCount: 0,
     };
     contacts.push(contact);
     saveSettingsDebounced();
     return contact;
+}
+
+// Ищет уже существующий контакт по имени по тем же правилам, что и карточки
+// персонажей (точное совпадение → вхождение подстроки → транслитерация), чтобы
+// модель, назвав "Кару" чуть иначе, не плодила дубли контактов.
+function findContactByName(name) {
+    const variants = nameVariants(name).filter(Boolean);
+    if (variants.length === 0) return null;
+
+    const contacts = getContacts();
+
+    for (const variant of variants) {
+        const match = contacts.find((c) => normalizeName(c.name) === variant);
+        if (match) return match;
+    }
+
+    for (const variant of variants) {
+        const match = contacts.find((c) => {
+            const n = normalizeName(c.name);
+            return n && (n.includes(variant) || variant.includes(n));
+        });
+        if (match) return match;
+    }
+
+    return null;
+}
+
+function getUnreadCount(contact) {
+    return Number.isFinite(contact?.unreadCount) ? contact.unreadCount : 0;
+}
+
+function getTotalUnread() {
+    return getContacts().reduce((sum, c) => sum + getUnreadCount(c), 0);
+}
+
+function markContactRead(contactId) {
+    const contact = getContactById(contactId);
+    if (!contact || getUnreadCount(contact) === 0) return;
+    contact.unreadCount = 0;
+    saveSettingsDebounced();
 }
 
 function setContactIncludeInRoleplay(contactId, included) {
@@ -367,41 +433,21 @@ const worldInfoCacheByContact = new Map();
 
 // generateRaw() не подмешивает лорбук сам — сканируем на ключевые слова вручную
 // через штатный метод SillyTavern. isDryRun=true, чтобы не тратить одноразовые
-// срабатывания записей лорбука.
-async function buildWorldInfoSnippet(contact, userText, { allowCached = false } = {}) {
+// срабатывания записей лорбука. cacheKey нужен только там, где разрешено
+// переиспользование (allowCached), см. WORLD_INFO_CACHE_TTL_MS.
+async function scanWorldInfo(scanChat, { allowCached = false, cacheKey = null } = {}) {
     const settings = ensureSettings();
     if (!settings.includeLorebook) return "";
 
     const context = getContext();
     if (typeof context.getWorldInfoPrompt !== "function") return "";
 
-    if (allowCached) {
-        const cached = worldInfoCacheByContact.get(contact.id);
+    if (allowCached && cacheKey) {
+        const cached = worldInfoCacheByContact.get(cacheKey);
         if (cached && Date.now() - cached.timestamp < WORLD_INFO_CACHE_TTL_MS) return cached.snippet;
     }
 
     try {
-        const roleplayChat = (Array.isArray(context.chat) ? context.chat : []).slice(-settings.contextMessages);
-
-        // Лорбук триггерится по ключевым словам в переданном тексте — а сама
-        // переписка в телефоне (имя контакта, SMS-сообщения) в основной ролевой
-        // чат никогда не попадает. Без этого NPC, которого обсуждали только по
-        // телефону (как "Рейес" не в основном чате, а только в SMS), никогда не
-        // активирует свою запись в лорбуке, сколько бы мы ни улучшали сравнение
-        // строк самого имени контакта. Добавляем синтетическую "реплику" с именем
-        // контакта (и его транслитерацией — вдруг лорбук написан на другом языке),
-        // последними сообщениями переписки и новым текстом, чтобы у лорбука было
-        // с чем сравнивать ключевые слова.
-        const phoneMessages = getMessages(contact.id)
-            .slice(-settings.phoneHistoryLimit)
-            .map((m) => m.text);
-        const phoneScanText = [contact.name, transliterateToLatin(contact.name), ...phoneMessages, userText]
-            .filter(Boolean)
-            .join("\n");
-        const scanChat = phoneScanText
-            ? [...roleplayChat, { name: contact.name, is_user: false, mes: phoneScanText }]
-            : roleplayChat;
-
         // Второй параметр — это бюджет токенов, который система лорбука пытается
         // заполнить записями. Если передать полный context.maxContext (весь размер
         // контекста подключённой модели — у современных моделей это десятки/сотни
@@ -413,12 +459,39 @@ async function buildWorldInfoSnippet(contact, userText, { allowCached = false } 
         const worldInfoText = result?.worldInfoString?.trim();
         const snippet = worldInfoText ? `Мировая информация (лорбук), которая может быть уместна:\n${worldInfoText}\n\n` : "";
 
-        worldInfoCacheByContact.set(contact.id, { snippet, timestamp: Date.now() });
+        if (cacheKey) worldInfoCacheByContact.set(cacheKey, { snippet, timestamp: Date.now() });
         return snippet;
     } catch (error) {
         console.error("[SillyPhone] world info lookup failed", error);
         return "";
     }
+}
+
+async function buildWorldInfoSnippet(contact, userText, { allowCached = false } = {}) {
+    const settings = ensureSettings();
+    const context = getContext();
+    const roleplayChat = (Array.isArray(context.chat) ? context.chat : []).slice(-settings.contextMessages);
+
+    // Лорбук триггерится по ключевым словам в переданном тексте — а сама
+    // переписка в телефоне (имя контакта, SMS-сообщения) в основной ролевой
+    // чат никогда не попадает. Без этого NPC, которого обсуждали только по
+    // телефону (как "Рейес" не в основном чате, а только в SMS), никогда не
+    // активирует свою запись в лорбуке, сколько бы мы ни улучшали сравнение
+    // строк самого имени контакта. Добавляем синтетическую "реплику" с именем
+    // контакта (и его транслитерацией — вдруг лорбук написан на другом языке),
+    // последними сообщениями переписки и новым текстом, чтобы у лорбука было
+    // с чем сравнивать ключевые слова.
+    const phoneMessages = getMessages(contact.id)
+        .slice(-settings.phoneHistoryLimit)
+        .map((m) => m.text);
+    const phoneScanText = [contact.name, transliterateToLatin(contact.name), ...phoneMessages, userText]
+        .filter(Boolean)
+        .join("\n");
+    const scanChat = phoneScanText
+        ? [...roleplayChat, { name: contact.name, is_user: false, mes: phoneScanText }]
+        : roleplayChat;
+
+    return scanWorldInfo(scanChat, { allowCached, cacheKey: contact.id });
 }
 
 function buildPhoneHistorySnippet(contact) {
@@ -660,6 +733,105 @@ async function generateReply(contactId, userText) {
     return parseBubbles(raw, contact.name);
 }
 
+// ---------------------------------------------------------------------------
+// Входящие сообщения по шансу: после ответа в основном ролевом чате кто-то из
+// мира может написать сам, без инициативы пользователя.
+// ---------------------------------------------------------------------------
+
+const AUTO_MESSAGE_NO_ONE = "НЕТ";
+const AUTO_MESSAGE_CONTACT_MARKER = "КОНТАКТ:";
+
+function buildAutoMessageSystemPrompt() {
+    const context = getContext();
+    const userName = context.name1 || "Пользователь";
+
+    return [
+        `Ты — ведущий текстовой ролевой игры. Твоя задача: решить, напишет ли кто-нибудь из мира этой истории пользователю по имени "${userName}" в мессенджер на телефоне прямо сейчас, и если да — написать это сообщение от его лица.`,
+        "",
+        "Кто может написать:",
+        "- любой персонаж или NPC из этой истории, у которого есть повод связаться именно сейчас;",
+        `- в первую очередь тот, с кем это логично по последним событиям (например, если ${userName} только что взял у кого-то номер телефона, обменялся контактами, договорился о чём-то, поссорился, кого-то ждут или о ком-то беспокоятся);`,
+        "- если в списке контактов ниже уже есть подходящий человек — пиши ИМЕННО от его лица и указывай его имя ровно так, как оно записано в списке.",
+        "",
+        "Формат ответа — ОЧЕНЬ ВАЖНО:",
+        `- Если сейчас никто по сюжету логично не написал бы — ответь одним словом: ${AUTO_MESSAGE_NO_ONE}. Это нормальный и частый ответ, не выдумывай повод на пустом месте.`,
+        `- Если кто-то пишет — первой строкой укажи "${AUTO_MESSAGE_CONTACT_MARKER} <имя персонажа>", а дальше с новой строки сами сообщения.`,
+        `- Каждое сообщение-пузырёк с новой строки, от 1 до ${MAX_BUBBLES} штук, как в живой переписке.`,
+        "- Не добавляй имя персонажа в начале строк сообщений, не используй markdown-разметку, не нумеруй сообщения и ничего не поясняй от себя.",
+        "- Это человек пишет первым, по своей инициативе — сообщение должно быть уместным поводом, а не ответом на несуществующую реплику.",
+        "- Пиши на русском языке, если по сюжету персонаж не должен использовать другой язык.",
+    ].join("\n");
+}
+
+async function buildAutoMessagePrompt() {
+    const context = getContext();
+    const chat = Array.isArray(context.chat) ? context.chat : [];
+
+    // Контекст намеренно урезан по сравнению с обычной перепиской: это
+    // дополнительный запрос поверх каждого удачного броска кубика.
+    const recentChat = chat.slice(-AUTO_MESSAGE_CONTEXT_MESSAGES);
+    const recentText = recentChat.map((m) => `${m.name}: ${m.mes}`).join("\n");
+
+    const parts = [];
+    if (recentText) parts.push(`Последние события в ролевой игре:\n${recentText}\n`);
+
+    const card = getKnownCharacters()[0];
+    if (card) {
+        const description = cardField(card, "description");
+        const personality = cardField(card, "personality");
+        if (description) parts.push(`Главный персонаж этой истории — ${card.name}. Описание: ${description}\n`);
+        if (personality) parts.push(`Черты характера ${card.name}: ${personality}\n`);
+    }
+
+    const worldInfoSnippet = await scanWorldInfo(recentChat);
+    if (worldInfoSnippet) parts.push(worldInfoSnippet);
+
+    const contacts = getContacts();
+    parts.push(
+        contacts.length
+            ? `Контакты, которые уже есть в телефоне (если пишет кто-то из них — указывай имя ровно так):\n${contacts.map((c) => `— ${c.name}`).join("\n")}\n`
+            : "В телефоне пока нет ни одного контакта.\n",
+    );
+
+    parts.push(`Решай: напишет ли кто-нибудь сейчас? Если нет — ответь ${AUTO_MESSAGE_NO_ONE}.`);
+
+    return parts.join("\n");
+}
+
+// Разбирает ответ модели в { name, bubbles }. Возвращает null, если писать никто
+// не должен — это штатный исход, а не ошибка.
+function parseAutoMessageResponse(raw) {
+    const text = (raw || "").trim();
+    if (!text) return null;
+
+    const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    if (lines.length === 0) return null;
+
+    // Явный отказ. Проверяем по первой значимой строке, а не по всему тексту —
+    // модель иногда добавляет короткое пояснение следом.
+    if (new RegExp(`^${AUTO_MESSAGE_NO_ONE}\\b`, "i").test(lines[0])) return null;
+
+    const markerIndex = lines.findIndex((l) => l.toUpperCase().startsWith(AUTO_MESSAGE_CONTACT_MARKER));
+    if (markerIndex === -1) return null;
+
+    const name = lines[markerIndex].slice(AUTO_MESSAGE_CONTACT_MARKER.length).trim();
+    if (!name) return null;
+
+    const bubbles = parseBubbles(lines.slice(markerIndex + 1).join("\n"), name);
+    if (bubbles.length === 0) return null;
+
+    return { name, bubbles };
+}
+
+async function generateAutoMessage() {
+    const settings = ensureSettings();
+    const systemPrompt = buildAutoMessageSystemPrompt();
+    const prompt = await buildAutoMessagePrompt();
+
+    const raw = ((await callLLM(systemPrompt, prompt, settings.maxTokens)) || "").trim();
+    return parseAutoMessageResponse(raw);
+}
+
 // Оценка размера СЛЕДУЮЩЕГО запроса для этого контакта — не сумма прошлых трат,
 // а то, сколько токенов реально уйдёт в ИИ прямо сейчас (system+user промпт с тем
 // же содержимым, что соберёт generateReply, но с пустым текстом сообщения как
@@ -767,8 +939,11 @@ function renderContactRow(contact) {
         ? '<i class="fa-solid fa-eye sp-contact-included-badge" title="Учитывается в основном ролевом чате"></i>'
         : "";
 
+    const unread = getUnreadCount(contact);
+    const unreadBadge = unread > 0 ? `<span class="sp-unread-badge" title="Непрочитанные сообщения">${unread > 99 ? "99+" : unread}</span>` : "";
+
     return `
-        <div class="sp-contact-row" data-contact-id="${contact.id}">
+        <div class="sp-contact-row${unread > 0 ? " sp-contact-row-unread" : ""}" data-contact-id="${contact.id}">
             ${renderAvatar(contact)}
             <div class="sp-contact-info">
                 <div class="sp-contact-name">${escapeHtml(contact.name)}${includedBadge}</div>
@@ -776,6 +951,7 @@ function renderContactRow(contact) {
             </div>
             <div class="sp-contact-meta">
                 <span class="sp-contact-time">${escapeHtml(time)}</span>
+                ${unreadBadge}
                 <button type="button" class="sp-contact-delete" title="Удалить контакт" data-contact-id="${contact.id}"><i class="fa-solid fa-trash"></i></button>
             </div>
         </div>
@@ -928,6 +1104,8 @@ function openContact(contactId) {
     if (!getContactById(contactId)) return;
     currentView = "chat";
     activeContactId = contactId;
+    markContactRead(contactId);
+    refreshWandUnreadIndicator();
     renderView();
     $("#sp_chat_input").trigger("focus");
     refreshChatTokenBadge(contactId);
@@ -954,6 +1132,59 @@ function showTypingIndicator() {
 
 function hideTypingIndicator() {
     $("#sp_typing_indicator").hide();
+}
+
+// ---------------------------------------------------------------------------
+// Пуш-уведомления и индикатор непрочитанного.
+// ---------------------------------------------------------------------------
+
+// Точка на пункте "Телефон" в меню волшебной палочки: пуш висит всего несколько
+// секунд, и без постоянного индикатора входящее сообщение легко пропустить,
+// когда телефон закрыт. Считается по текущему ролевому чату — у каждого чата
+// свой телефон.
+function refreshWandUnreadIndicator() {
+    const $button = $("#sillyphone_wand_button");
+    if (!$button.length) return;
+
+    const total = getTotalUnread();
+    $button.find(".sp-wand-unread").remove();
+    if (total > 0) {
+        $button.append(`<span class="sp-wand-unread" title="Непрочитанных сообщений: ${total}"></span>`);
+    }
+}
+
+// Уведомление живёт в body, а не внутри оверлея телефона: оно обязано появляться
+// именно тогда, когда телефон закрыт.
+function ensurePushContainer() {
+    let $container = $("#sp_push_container");
+    if (!$container.length) {
+        $("body").append('<div id="sp_push_container"></div>');
+        $container = $("#sp_push_container");
+    }
+    return $container;
+}
+
+function showPushNotification(contact, previewText) {
+    const $container = ensurePushContainer();
+    const id = `sp_push_${generateId()}`;
+
+    $container.append(`
+        <div class="sp-push" id="${id}" data-contact-id="${contact.id}" title="Открыть переписку">
+            ${renderAvatar(contact)}
+            <div class="sp-push-body">
+                <div class="sp-push-title">Новое сообщение!</div>
+                <div class="sp-push-name">${escapeHtml(contact.name)}</div>
+                <div class="sp-push-text">${escapeHtml(previewText)}</div>
+            </div>
+        </div>
+    `);
+
+    const $push = $(`#${id}`);
+    setTimeout(() => {
+        $push.addClass("sp-push-leaving");
+        // Даём доиграть анимации ухода, прежде чем убрать элемент из DOM.
+        setTimeout(() => $push.remove(), 300);
+    }, PUSH_NOTIFICATION_MS);
 }
 
 function appendMessageDom(message) {
@@ -1005,6 +1236,83 @@ async function revealBubbles(contactId, bubbles) {
     hideTypingIndicator();
     refreshHomeIfVisible();
     syncExtensionPrompt();
+}
+
+// ---------------------------------------------------------------------------
+// Входящие «по своей инициативе»: бросок кубика после ответа в ролевом чате.
+// ---------------------------------------------------------------------------
+
+// Кладёт пришедшие сами сообщения в переписку. Если пользователь прямо сейчас
+// смотрит на этот чат — показываем их вживую и не помечаем непрочитанными,
+// иначе копим счётчик и пингуем пушем.
+function deliverAutoMessage(contact, bubbles) {
+    const viewing = isViewingContact(contact.id);
+
+    bubbles.forEach((text) => {
+        const message = addMessage(contact.id, "contact", text);
+        if (viewing) appendMessageDom(message);
+    });
+
+    if (!viewing) {
+        contact.unreadCount = getUnreadCount(contact) + bubbles.length;
+        saveSettingsDebounced();
+        showPushNotification(contact, bubbles[0]);
+    }
+
+    refreshWandUnreadIndicator();
+    refreshHomeIfVisible();
+    syncExtensionPrompt();
+}
+
+async function runAutoMessage() {
+    autoMessageInFlight = true;
+    try {
+        const result = await generateAutoMessage();
+        // null — штатный исход: модель решила, что писать сейчас некому.
+        if (!result) return;
+
+        const contact = findContactByName(result.name) || addContact(result.name);
+        if (!contact) return;
+
+        deliverAutoMessage(contact, result.bubbles);
+    } catch (error) {
+        // Входящие — фоновая необязательная механика: ошибка не должна лезть
+        // пользователю тостом посреди ролевой игры.
+        console.error("[SillyPhone] auto message failed", error);
+    } finally {
+        autoMessageInFlight = false;
+    }
+}
+
+// Вызывается, когда в основном ролевом чате отрисован ответ персонажа.
+// Каждый гвард здесь закрывает конкретный сценарий ложного срабатывания —
+// см. комментарии.
+function onRoleplayMessageRendered(messageId) {
+    const settings = ensureSettings();
+    if (!settings.incomingChance) return;
+
+    // Чат только что загрузился и отрисовывает свою историю — иначе открытие
+    // любого чата давало бы шквал «входящих» по старым сообщениям.
+    if (Date.now() < suppressAutoMessagesUntil) return;
+
+    // Одновременно идёт другая генерация — не устраиваем гонку запросов.
+    if (autoMessageInFlight || inFlightContacts.size > 0) return;
+
+    const index = Number(messageId);
+    const context = getContext();
+    const chat = Array.isArray(context.chat) ? context.chat : [];
+    const message = Number.isInteger(index) ? chat[index] : chat[chat.length - 1];
+
+    // Своё же сообщение пользователя и системные — не повод.
+    if (!message || message.is_user || message.is_system) return;
+
+    // Свайп/перегенерация того же ответа не должны бросать кубик заново.
+    if (lastHandledMessageIndex === index) return;
+    lastHandledMessageIndex = index;
+
+    if (Math.random() * 100 >= settings.incomingChance) return;
+
+    runAutoMessage();
 }
 
 async function onSendClick() {
@@ -1156,9 +1464,16 @@ function onChatChanged() {
     // id контактов уникальны в пределах чата, но лорбук и история — уже другие,
     // поэтому кэш скана от прошлого чата больше не релевантен.
     worldInfoCacheByContact.clear();
+
+    // Новый чат сейчас отрисует свою историю сообщений — на это время глушим
+    // авто-сообщения, иначе каждое открытие чата давало бы пачку "входящих".
+    suppressAutoMessagesUntil = Date.now() + CHAT_LOAD_SUPPRESS_MS;
+    lastHandledMessageIndex = null;
+
     // getChatKey() теперь укажет на новый чат — пересинхронизируем инъекцию под его
     // собственные отмеченные контакты (или снимаем её, если в новом чате таких нет).
     syncExtensionPrompt();
+    refreshWandUnreadIndicator();
 }
 
 // ---------------------------------------------------------------------------
@@ -1174,6 +1489,8 @@ function loadSettingsUi() {
     $("#sp_max_tokens").val(settings.maxTokens);
     $("#sp_phone_history_limit").val(settings.phoneHistoryLimit);
     $("#sp_bubble_delay").val(settings.bubbleDelay);
+    $("#sp_incoming_chance").val(settings.incomingChance);
+    $("#sp_incoming_chance_value").text(`${settings.incomingChance}%`);
     $("#sp_use_custom_api").prop("checked", settings.useCustomApi);
     $("#sp_custom_api_endpoint").val(settings.customApiEndpoint);
     $("#sp_custom_api_model").val(settings.customApiModel);
@@ -1235,6 +1552,15 @@ function onBubbleDelayInput(event) {
     saveSettingsDebounced();
 }
 
+function onIncomingChanceInput(event) {
+    let value = parseInt($(event.target).val(), 10);
+    if (Number.isNaN(value)) value = defaultSettings.incomingChance;
+    value = Math.min(100, Math.max(0, value));
+    ensureSettings().incomingChance = value;
+    $("#sp_incoming_chance_value").text(`${value}%`);
+    saveSettingsDebounced();
+}
+
 function onUseCustomApiInput(event) {
     ensureSettings().useCustomApi = Boolean($(event.target).prop("checked"));
     saveSettingsDebounced();
@@ -1279,6 +1605,7 @@ jQuery(async () => {
     $("#sp_max_tokens").on("input", onMaxTokensInput);
     $("#sp_phone_history_limit").on("input", onPhoneHistoryLimitInput);
     $("#sp_bubble_delay").on("input", onBubbleDelayInput);
+    $("#sp_incoming_chance").on("input", onIncomingChanceInput);
     $("#sp_use_custom_api").on("input", onUseCustomApiInput);
     $("#sp_custom_api_endpoint").on("input", onCustomApiEndpointInput);
     $("#sp_custom_api_model").on("input", onCustomApiModelInput);
@@ -1326,10 +1653,30 @@ jQuery(async () => {
         this.style.height = "auto";
         this.style.height = `${Math.min(120, this.scrollHeight)}px`;
     });
+    $(document).on("click", ".sp-push", function () {
+        const contactId = $(this).data("contactId");
+        $(this).remove();
+        if (!$("#sp_overlay").length) openPopup();
+        openContact(contactId);
+    });
 
     const context = getContext();
     if (context.eventSource && context.event_types?.CHAT_CHANGED) {
         context.eventSource.on(context.event_types.CHAT_CHANGED, onChatChanged);
+    }
+
+    // Событие "ответ персонажа готов и показан" — точка, где бросается кубик на
+    // входящее сообщение. Точный набор событий отличается между версиями
+    // SillyTavern, поэтому берём первое доступное: CHARACTER_MESSAGE_RENDERED
+    // (ответ уже отрисован) либо MESSAGE_RECEIVED. Если нет ни одного — фича
+    // просто не включается, всё остальное расширение работает как раньше.
+    if (context.eventSource && context.event_types) {
+        const incomingEvent = context.event_types.CHARACTER_MESSAGE_RENDERED || context.event_types.MESSAGE_RECEIVED;
+        if (incomingEvent) {
+            context.eventSource.on(incomingEvent, onRoleplayMessageRendered);
+        } else {
+            console.warn("[SillyPhone] нет подходящего события чата — входящие сообщения по шансу отключены");
+        }
     }
 
     const wandButtonHtml = `
@@ -1341,6 +1688,8 @@ jQuery(async () => {
     $("#extensionsMenu").append(wandButtonHtml);
     $(document).on("click", "#sillyphone_wand_button", openPopup);
 
-    // На случай, если для этого чата уже были отмеченные контакты с прошлой сессии.
+    // На случай, если для этого чата уже были отмеченные контакты и непрочитанные
+    // сообщения с прошлой сессии.
     syncExtensionPrompt();
+    refreshWandUnreadIndicator();
 });

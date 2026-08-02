@@ -43,6 +43,14 @@
 
             <hr />
 
+            <label for="sp_incoming_chance">
+                <span>Шанс, что вам напишут сами: <b id="sp_incoming_chance_value">15%</b></span>
+            </label>
+            <input id="sp_incoming_chance" type="range" min="0" max="100" step="1" style="width: 100%;" />
+            <small>После каждого ответа в основном ролевом чате бросается кубик. Если выпало — модель отдельным запросом решает, кто из мира напишет вам в телефон и что именно (и может решить, что сейчас никто не написал бы). Незнакомый персонаж появится новым контактом сам. 0% полностью выключает фичу. Учтите: каждое срабатывание — это дополнительный запрос к модели.</small>
+
+            <hr />
+
             <label class="checkbox_label" for="sp_use_custom_api">
                 <input id="sp_use_custom_api" type="checkbox" />
                 <span>Свой API для телефона (необязательно)</span>
