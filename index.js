@@ -80,6 +80,11 @@ let autoMessageInFlight = false;
 let lastHandledMessageIndex = null; // чтобы свайп/перегенерация не бросали кубик заново
 let suppressAutoMessagesUntil = 0; // см. CHAT_LOAD_SUPPRESS_MS
 
+// Где показать черту "Новые сообщения" — { contactId, messageId }. Живёт только в
+// памяти: черта должна пропадать при закрытии чата и после ответа, а не
+// переживать перезагрузку страницы.
+let newMessagesAnchor = null;
+
 // ---------------------------------------------------------------------------
 // Настройки и хранилище (данные телефона лежат внутри extension_settings,
 // изолированные по ключу текущего ролевого чата — так у каждого чата свой
@@ -218,13 +223,31 @@ function setContactIncludeInRoleplay(contactId, included) {
     syncExtensionPrompt();
 }
 
+// Удаление контакта должно вычищать ВСЁ, что от него оставалось: сообщения,
+// кэш скана лорбука, непрочитанное, черту "новые сообщения", висящие пуши и
+// служебные пометки. Иначе удалённый чат продолжал бы влиять на телефон и на
+// промпт основного чата.
 function removeContact(contactId) {
     const bucket = getChatBucket(getChatKey());
     bucket.contacts = bucket.contacts.filter((c) => c.id !== contactId);
     delete bucket.messages[contactId];
+
     worldInfoCacheByContact.delete(contactId);
+    inFlightContacts.delete(contactId);
+    pendingBadgeRefreshes.delete(contactId);
+    if (newMessagesAnchor?.contactId === contactId) newMessagesAnchor = null;
+    $(`.sp-push[data-contact-id="${contactId}"]`).remove();
+
+    if (activeContactId === contactId) {
+        activeContactId = null;
+        currentView = "home";
+    }
+
     saveSettingsDebounced();
+    // Снимает вклад этой переписки из промпта основного чата (или убирает
+    // инъекцию целиком, если отмеченных контактов больше не осталось).
     syncExtensionPrompt();
+    refreshWandUnreadIndicator();
 }
 
 function addMessage(contactId, sender, text) {
@@ -238,15 +261,26 @@ function addMessage(contactId, sender, text) {
 function clearContactMessages(contactId) {
     const bucket = getChatBucket(getChatKey());
     bucket.messages[contactId] = [];
+
     worldInfoCacheByContact.delete(contactId);
+    if (newMessagesAnchor?.contactId === contactId) newMessagesAnchor = null;
+
+    const contact = getContactById(contactId);
+    if (contact) contact.unreadCount = 0;
+
     saveSettingsDebounced();
     syncExtensionPrompt();
+    refreshWandUnreadIndicator();
 }
 
 // Подмешивает переписку контактов, отмеченных "учитывать в ролевом чате", в промпт
 // основного чата — тем же способом, что использует Author's Note/сторонние
 // расширения (setExtensionPrompt). Если ни один контакт не отмечен (или у отмеченных
 // пока нет сообщений) — снимает инъекцию.
+//
+// В основной чат уходит ТОЛЬКО сам текст сообщений: никаких пояснений, заголовков
+// и инструкций от расширения. Единственное, что остаётся кроме текста, — имя
+// автора перед каждой репликой, без него набор строк невозможно прочитать.
 function syncExtensionPrompt() {
     const context = getContext();
     if (typeof context.setExtensionPrompt !== "function") return;
@@ -259,8 +293,7 @@ function syncExtensionPrompt() {
         .map((contact) => {
             const messages = getMessages(contact.id).slice(-settings.phoneHistoryLimit);
             if (messages.length === 0) return null;
-            const lines = messages.map((m) => `${m.sender === "user" ? userName : contact.name}: ${m.text}`);
-            return `Переписка по SMS с ${contact.name}:\n${lines.join("\n")}`;
+            return messages.map((m) => `${m.sender === "user" ? userName : contact.name}: ${m.text}`).join("\n");
         })
         .filter(Boolean);
 
@@ -269,11 +302,9 @@ function syncExtensionPrompt() {
         return;
     }
 
-    const text = `[Переписка по телефону, которая известна ${userName} и может быть уместна для контекста:\n${blocks.join("\n\n")}]`;
-
     context.setExtensionPrompt(
         EXTENSION_PROMPT_KEY,
-        text,
+        blocks.join("\n\n"),
         extension_prompt_types.IN_PROMPT,
         EXTENSION_PROMPT_DEPTH,
         false,
@@ -536,6 +567,10 @@ function buildSystemPrompt(contact, card) {
         );
     }
 
+    lines.push(
+        `Учитывай, где персонаж физически находится по последним событиям ролевой игры и что вокруг него происходит. Если он сейчас рядом с ${userName} или занят чем-то, это влияет на то, как и что он пишет. Реагируй на такую ситуацию так, как отреагировал бы именно этот персонаж со своим характером, а не нейтрально-шаблонно.`,
+    );
+
     lines.push("Формат ответа — ОЧЕНЬ ВАЖНО:");
     lines.push("- Отвечай только текстом сообщений от лица персонажа, как будто пишешь в мессенджере (SMS/чат).");
     lines.push("- Раздели ответ на отдельные сообщения-пузырьки — каждое сообщение с новой строки.");
@@ -752,6 +787,8 @@ function buildAutoMessageSystemPrompt() {
         "- любой персонаж или NPC из этой истории, у которого есть повод связаться именно сейчас;",
         `- в первую очередь тот, с кем это логично по последним событиям (например, если ${userName} только что взял у кого-то номер телефона, обменялся контактами, договорился о чём-то, поссорился, кого-то ждут или о ком-то беспокоятся);`,
         "- если в списке контактов ниже уже есть подходящий человек — пиши ИМЕННО от его лица и указывай его имя ровно так, как оно записано в списке.",
+        "",
+        `Учитывай, где этот персонаж физически находится по последним событиям и что вокруг него происходит. Если он сейчас рядом с ${userName} или занят чем-то, это влияет на то, стал бы он вообще писать и как именно. Пиши так, как это сделал бы именно он со своим характером, а не нейтрально-шаблонно.`,
         "",
         "Формат ответа — ОЧЕНЬ ВАЖНО:",
         `- Если сейчас никто по сюжету логично не написал бы — ответь одним словом: ${AUTO_MESSAGE_NO_ONE}. Это нормальный и частый ответ, не выдумывай повод на пустом месте.`,
@@ -1041,11 +1078,20 @@ function renderTypingIndicator() {
     `;
 }
 
+function renderNewMessagesDivider() {
+    return '<div class="sp-new-divider"><span>Новые сообщения</span></div>';
+}
+
 function renderChatMessagesHtml(contact) {
     const messages = getMessages(contact.id);
-    const body = messages.length
-        ? messages.map((m) => renderMessageBubble(m, false)).join("")
-        : '<div class="sp-empty">Начните переписку — напишите первое сообщение.</div>';
+    if (messages.length === 0) {
+        return '<div class="sp-empty">Начните переписку — напишите первое сообщение.</div>' + renderTypingIndicator();
+    }
+
+    const dividerBeforeId = newMessagesAnchor?.contactId === contact.id ? newMessagesAnchor.messageId : null;
+    const body = messages
+        .map((m) => (m.id === dividerBeforeId ? renderNewMessagesDivider() : "") + renderMessageBubble(m, false))
+        .join("");
 
     return body + renderTypingIndicator();
 }
@@ -1097,13 +1143,24 @@ function renderView() {
 function goHome() {
     currentView = "home";
     activeContactId = null;
+    newMessagesAnchor = null; // чат закрыт — черта "Новые сообщения" своё отслужила
     renderView();
 }
 
 function openContact(contactId) {
-    if (!getContactById(contactId)) return;
+    const contact = getContactById(contactId);
+    if (!contact) return;
+
     currentView = "chat";
     activeContactId = contactId;
+
+    // Черту "Новые сообщения" ставим ПЕРЕД сбросом счётчика: она отмечает, где
+    // начинается то, что пришло, пока чат был закрыт.
+    const unread = getUnreadCount(contact);
+    const messages = getMessages(contactId);
+    const firstUnread = unread > 0 ? messages[Math.max(0, messages.length - unread)] : null;
+    newMessagesAnchor = firstUnread ? { contactId, messageId: firstUnread.id } : null;
+
     markContactRead(contactId);
     refreshWandUnreadIndicator();
     renderView();
@@ -1164,6 +1221,12 @@ function ensurePushContainer() {
     return $container;
 }
 
+function dismissPush($push) {
+    $push.addClass("sp-push-leaving");
+    // Даём доиграть анимации ухода, прежде чем убрать элемент из DOM.
+    setTimeout(() => $push.remove(), 300);
+}
+
 function showPushNotification(contact, previewText) {
     const $container = ensurePushContainer();
     const id = `sp_push_${generateId()}`;
@@ -1179,12 +1242,27 @@ function showPushNotification(contact, previewText) {
         </div>
     `);
 
-    const $push = $(`#${id}`);
-    setTimeout(() => {
-        $push.addClass("sp-push-leaving");
-        // Даём доиграть анимации ухода, прежде чем убрать элемент из DOM.
-        setTimeout(() => $push.remove(), 300);
-    }, PUSH_NOTIFICATION_MS);
+    setTimeout(() => dismissPush($(`#${id}`)), PUSH_NOTIFICATION_MS);
+}
+
+// Пуш "кто-то печатает" показывается сразу при удачном броске кубика и висит,
+// пока идёт генерация: имя специально не раскрываем — интрига до самого
+// сообщения. В отличие от обычного пуша он не кликабелен (открывать ещё нечего)
+// и не гасится по таймеру, его снимает hidePendingPush().
+function showPendingPush() {
+    ensurePushContainer().append(`
+        <div class="sp-push sp-push-pending" id="sp_push_pending">
+            <div class="sp-push-pending-dots"><span></span><span></span><span></span></div>
+            <div class="sp-push-body">
+                <div class="sp-push-name">Вам кто-то пишет…</div>
+            </div>
+        </div>
+    `);
+}
+
+function hidePendingPush() {
+    const $pending = $("#sp_push_pending");
+    if ($pending.length) dismissPush($pending);
 }
 
 function appendMessageDom(message) {
@@ -1266,8 +1344,17 @@ function deliverAutoMessage(contact, bubbles) {
 
 async function runAutoMessage() {
     autoMessageInFlight = true;
+    showPendingPush();
+
+    // Пока идёт генерация, пользователь может переключить ролевой чат — тогда
+    // getChatKey() уже укажет на другой телефон, и сообщение уехало бы не в тот
+    // чат. Запоминаем, для какого чата всё затевалось.
+    const chatKeyAtStart = getChatKey();
+
     try {
         const result = await generateAutoMessage();
+
+        if (getChatKey() !== chatKeyAtStart) return;
         // null — штатный исход: модель решила, что писать сейчас некому.
         if (!result) return;
 
@@ -1280,6 +1367,7 @@ async function runAutoMessage() {
         // пользователю тостом посреди ролевой игры.
         console.error("[SillyPhone] auto message failed", error);
     } finally {
+        hidePendingPush();
         autoMessageInFlight = false;
     }
 }
@@ -1355,6 +1443,12 @@ async function onSendClick() {
             $("#sp_chat_send").prop("disabled", false);
             $input.trigger("focus");
         }
+        // Пользователь написал и получил ответ — прежние сообщения больше не
+        // "новые", черта уходит.
+        if (newMessagesAnchor?.contactId === contactId) {
+            newMessagesAnchor = null;
+            $(".sp-new-divider").remove();
+        }
         // Переписка выросла (новое сообщение пользователя, возможно и ответ) —
         // размер следующего запроса изменился, пересчитываем оценку.
         refreshChatTokenBadge(contactId);
@@ -1429,6 +1523,7 @@ function closePopup() {
     $("#sp_overlay").remove();
     $(document).off("keydown.sp");
     unbindViewportTracking();
+    newMessagesAnchor = null; // телефон закрыт — черта "Новые сообщения" своё отслужила
 }
 
 function openPopup() {

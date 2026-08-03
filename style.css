@@ -355,6 +355,27 @@
     border-bottom-left-radius: 4px;
 }
 
+/* Черта "Новые сообщения" перед первым непрочитанным. Ставится при открытии
+   чата и убирается, когда чат закрыт или пользователь уже ответил. */
+.sp-new-divider {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 4px 0;
+    font-size: 0.75em;
+    color: #e0483d;
+    opacity: 0.9;
+}
+
+.sp-new-divider::before,
+.sp-new-divider::after {
+    content: "";
+    flex: 1;
+    height: 1px;
+    background: currentColor;
+    opacity: 0.5;
+}
+
 .sp-bubble-appear {
     animation: sp-bubble-in 0.25s ease;
 }
@@ -500,6 +521,50 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+}
+
+/* Пуш "Вам кто-то пишет…" — висит, пока идёт генерация. Имя намеренно не
+   показываем, и кликать по нему нечего: контакта ещё нет. */
+.sp-push-pending {
+    cursor: default;
+    opacity: 0.9;
+}
+
+.sp-push-pending:hover {
+    border-color: var(--SmartThemeBorderColor, #444);
+}
+
+.sp-push-pending .sp-push-name {
+    font-weight: 400;
+    font-style: italic;
+    opacity: 0.85;
+}
+
+.sp-push-pending-dots {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    width: 40px;
+    height: 40px;
+    justify-content: center;
+    flex-shrink: 0;
+}
+
+.sp-push-pending-dots span {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: currentColor;
+    opacity: 0.5;
+    animation: sp-typing-bounce 1.1s infinite ease-in-out;
+}
+
+.sp-push-pending-dots span:nth-child(2) {
+    animation-delay: 0.15s;
+}
+
+.sp-push-pending-dots span:nth-child(3) {
+    animation-delay: 0.3s;
 }
 
 .sp-push-leaving {
